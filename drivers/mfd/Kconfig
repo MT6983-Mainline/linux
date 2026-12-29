@@ -1109,6 +1109,14 @@ config MFD_MAX8998
 	  additional drivers must be enabled in order to use the functionality
 	  of the device.
 
+config MFD_MT6338
+	tristate "MediaTek MT6338 Audio Companion PMIC"
+	depends on I2C
+	select MFD_CORE
+	select REGMAP_I2C
+	help
+	  Support for MediaTek MT6338 I2C audio companion PMIC.
+
 config MFD_MT6360
 	tristate "Mediatek MT6360 SubPMIC"
 	select MFD_CORE
@@ -1137,6 +1145,14 @@ config MFD_MT6370
 
 	  This driver can also be built as a module. If so, the module
 	  will be called "mt6370".
+
+config MFD_MT6375
+	tristate "MediaTek MT6375 SubPMIC"
+	select MFD_CORE
+	select REGMAP_I2C
+	depends on I2C
+	help
+	  Say Y here to enable MT6375 SubPMIC functional support.
 
 config MFD_MT6397
 	tristate "MediaTek MT6397 PMIC Support"
@@ -2578,5 +2594,32 @@ config MFD_MAX7360
 	  additional drivers must be enabled in order to use the functionality
 	  of the device.
 
+config MFD_MT6685
+	tristate "MediaTek MT6685 SPMI PMIC"
+	depends on OF && SPMI
+	select MFD_CORE
+	select REGMAP_SPMI
+	select REGMAP_IRQ
+	help
+	  Support for the MediaTek MT6685 companion PMIC accessed over SPMI.
+
+if MFD_MT6685
+
+config MT6685_AUDCLK
+	tristate "MediaTek MT6685 audio DCXO clock control"
+	help
+	  Enables MT6685 XO_BBCK5 26 MHz external clock buffer control.
+
+endif
+
 endmenu
 endif
+
+config MFD_MTK_SPMI_PMIC
+	tristate "Mediatek SPMI PMICs"
+	depends on OF
+	depends on SPMI
+	select MFD_CORE
+	select REGMAP_SPMI
+	help
+	  This enables support for Mediatek SPMI PMICs (MT6363/MT6373/MT6368).

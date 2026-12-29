@@ -2853,6 +2853,30 @@ config SND_SOC_MT6359
 	  Enable support for the platform which uses MT6359 as
 	  external codec device.
 
+config SND_SOC_MT6338
+	tristate "MediaTek MT6338 audio codec"
+	depends on MFD_MT6338
+	help
+	  Support for the MediaTek MT6338 audio codec.
+
+config SND_SOC_MT6338_ACCDET
+	tristate "MediaTek MT6338 headset accessory detection"
+	depends on MFD_MT6338 && SND_SOC_MT6338
+	help
+	  Support for headset jack detection and buttons on MT6338.
+
+config SND_SOC_TFA98XX
+	tristate
+	help
+	  Core support for NXP/Goodix TFA98xx smart amplifiers.
+
+config SND_SOC_TFA9874
+	tristate "Goodix/TFA TFA9874 smart amplifier"
+	depends on I2C
+	select SND_SOC_TFA98XX
+	help
+	  Goodix-branded TFA9874 smart speaker amplifiers (I2S + firmware).
+
 config SND_SOC_MT6359_ACCDET
 	tristate "MediaTek MT6359 ACCDET driver"
 	depends on MTK_PMIC_WRAP

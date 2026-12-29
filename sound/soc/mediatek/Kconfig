@@ -5,6 +5,25 @@ config SND_SOC_MEDIATEK
 	tristate
 	select REGMAP_MMIO
 
+config SND_SOC_MTK_SMART_PHONE
+	bool "MediaTek smart phone AFE PCM ops / debugfs"
+	depends on SND_SOC_MEDIATEK
+	help
+	  Smart-phone specific PCM ops and debugfs interfaces shared by
+	  MT6983/MT6895 platform drivers.
+
+config SND_SOC_MTK_SRAM
+	bool "MediaTek audio SRAM manager"
+	depends on SND_SOC_MEDIATEK
+	help
+	  SRAM allocator used by MediaTek AFE platform drivers.
+
+config SND_SOC_MTK_SPK_AMP
+	bool "MediaTek speaker amplifier glue"
+	depends on SND_SOC_MEDIATEK
+	help
+	  Speaker codec/amp type detection glue between machine driver and tfa98xx.
+
 config SND_SOC_MT2701
 	tristate "ASoC support for Mediatek MT2701 chip"
 	depends on ARCH_MEDIATEK || COMPILE_TEST
@@ -215,6 +234,25 @@ config SND_SOC_MT8186_MT6366
 	  with the MT6366(MT6358) and other I2S audio codecs.
 	  Select Y if you have such device.
 	  If unsure select "N".
+
+config SND_SOC_MT6983
+	tristate "ASoC support for MediaTek MT6983 chip"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	depends on COMMON_CLK
+	select SND_SOC_MEDIATEK
+	select SND_SOC_MTK_SMART_PHONE
+	select SND_SOC_MTK_SRAM
+	select SND_SOC_MTK_SPK_AMP
+	help
+	  ASoC AFE platform driver for MediaTek MT6983 (Dimensity 9000).
+
+config SND_SOC_MT6983_MT6338
+	tristate "ASoC Audio driver for MT6983 with MT6338 codec"
+	depends on SND_SOC_MT6983
+	select SND_SOC_MT6338
+	select SND_SOC_TFA9874
+	help
+	  ASoC machine driver for MediaTek MT6983 with MT6338 and TFA9874.
 
 config SND_SOC_MTK_BTCVSD
 	tristate "ALSA BT SCO CVSD/MSBC Driver"

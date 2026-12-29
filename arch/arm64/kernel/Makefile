@@ -90,3 +90,12 @@ endif
 
 # for cleaning
 subdir- += vdso vdso32
+
+ifeq ($(CONFIG_XIAOMI_MATISSE_EMBED_DTB),y)
+obj-y += matisse-dtb.o
+targets += matisse-board.dtb
+DTC_FLAGS_matisse-board := -i $(srctree)/arch/arm64/boot/dts/mediatek -i $(srctree)/include
+$(obj)/matisse-board.dtb: $(src)/matisse-board.dts $(srctree)/arch/arm64/boot/dts/mediatek/mt6983-xiaomi-matisse.dts $(srctree)/arch/arm64/boot/dts/mediatek/mt6983.dtsi FORCE
+	$(call if_changed_dep,dtc)
+$(obj)/matisse-dtb.o: $(obj)/matisse-board.dtb
+endif

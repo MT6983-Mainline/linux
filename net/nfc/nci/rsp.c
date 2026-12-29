@@ -223,7 +223,7 @@ static void nci_rf_disc_rsp_packet(struct nci_dev *ndev,
 	struct nci_conn_info *conn_info;
 	__u8 status = skb->data[0];
 
-	pr_debug("status 0x%x\n", status);
+	pr_info("MATISSE_NCI_RSP rf_disc status=0x%x len=%u state=%d\n", status, skb->len, atomic_read(&ndev->state));
 
 	if (status == NCI_STATUS_OK) {
 		atomic_set(&ndev->state, NCI_DISCOVERY);

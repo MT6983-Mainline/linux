@@ -2202,6 +2202,26 @@ static int device_prepare(struct device *dev, pm_message_t state)
 	bool smart_suspend;
 	int ret = 0;
 
+	/* 检测并修复休眠准备阶段损坏的 power.lock 与 mutex.wait_lock，避免 queued_spin_lock_slowpath 触发 Oops */
+	if (unlikely(atomic_read(&dev->power.lock.rlock.raw_lock.val) != 0)) {
+		pr_emerg("device_prepare: corrupted power.lock (val=0x%x) on %s (bus=%s drv=%s parent=%s), resetting\n",
+			 atomic_read(&dev->power.lock.rlock.raw_lock.val),
+			 dev_name(dev),
+			 dev->bus ? dev->bus->name : "none",
+			 dev->driver ? dev->driver->name : "none",
+			 dev->parent ? dev_name(dev->parent) : "none");
+		spin_lock_init(&dev->power.lock);
+	}
+	if (unlikely(atomic_read(&dev->mutex.wait_lock.raw_lock.val) != 0)) {
+		pr_emerg("device_prepare: corrupted mutex.wait_lock (val=0x%x) on %s (bus=%s drv=%s parent=%s), resetting\n",
+			 atomic_read(&dev->mutex.wait_lock.raw_lock.val),
+			 dev_name(dev),
+			 dev->bus ? dev->bus->name : "none",
+			 dev->driver ? dev->driver->name : "none",
+			 dev->parent ? dev_name(dev->parent) : "none");
+		mutex_init(&dev->mutex);
+	}
+
 	/*
 	 * If a device's parent goes into runtime suspend at the wrong time,
 	 * it won't be possible to resume the device.  To prevent this we

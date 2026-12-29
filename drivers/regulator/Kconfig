@@ -984,6 +984,18 @@ config REGULATOR_MT6363
 	  This driver supports the control of different power rails of device
 	  through regulator interface.
 
+config REGULATOR_MT6363_SPMI
+	tristate "MediaTek MT6363 SPMI PMIC Regulator (Dimensity 8100/9000)"
+	depends on MFD_MTK_SPMI_PMIC
+	help
+	  Say Y here to enable MT6363 SPMI PMIC regulator support via mtk-spmi-pmic.
+
+config REGULATOR_MT6373
+	tristate "MediaTek MT6373 SPMI PMIC Regulator"
+	depends on MFD_MTK_SPMI_PMIC
+	help
+	  Say Y here to enable MT6373 SPMI PMIC regulator support.
+
 config REGULATOR_MT6370
 	tristate "MT6370 SubPMIC Regulator"
 	depends on MFD_MT6370

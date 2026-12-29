@@ -317,6 +317,12 @@ config NVMEM_MICROCHIP_OTPC
 	  This driver enable the OTP controller available on Microchip SAMA7G5
 	  SoCs. It controls the access to the OTP memory connected to it.
 
+config NVMEM_MT6338_EFUSE
+	tristate "MediaTek MT6338 eFuse driver"
+	depends on MFD_MT6338
+	help
+	  Support for MediaTek MT6338 internal eFuse calibration NVMEM.
+
 config NVMEM_MTK_EFUSE
 	tristate "Mediatek SoCs EFUSE support"
 	depends on ARCH_MEDIATEK || COMPILE_TEST
@@ -327,6 +333,18 @@ config NVMEM_MTK_EFUSE
 
 	  This driver can also be built as a module. If so, the module
 	  will be called efuse-mtk.
+
+config NVMEM_MTK_DEVINFO
+	tristate "MediaTek bootloader devinfo NVMEM support"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	help
+	  The bootloader passes an efuse shadow table to the kernel in the
+	  /chosen "atag,devinfo" property. This driver exposes it as an NVMEM
+	  provider; on MT6983/MT6895 it is the authoritative source for the LVTS
+	  thermal sensor calibration.
+
+	  This driver can also be built as a module. If so, the module
+	  will be called nvmem-mtk-devinfo.
 
 config NVMEM_MXS_OCOTP
 	tristate "Freescale MXS On-Chip OTP Memory Support"

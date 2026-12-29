@@ -1202,4 +1202,32 @@ config MACSMC_POWER
 
 	  Say Y or M here if you have an Apple Silicon based Mac.
 
+config CHARGER_CLASS
+	tristate "MediaTek charger class"
+	help
+	  MediaTek charger device class (charger_device / charger_ops).
+
+config MT6375_CHARGER
+	tristate "MediaTek MT6375 charger"
+	depends on MFD_MT6375
+	depends on CHARGER_CLASS
+	help
+	  MT6375 charger driver (power supply + charger_device).
+
+config SC8561_CHARGER
+	tristate "SouthChip SC8561 charge pump"
+	depends on I2C
+	depends on CHARGER_CLASS
+	select REGMAP_I2C
+	help
+	  SouthChip SC8561/LN8410 2:1 and 4:1 charge-pump driver.
+
+config XAGA_CP_MANAGER
+	tristate "Xiaomi xaga/matisse charge-pump manager"
+	depends on CHARGER_CLASS
+	depends on TYPEC_TCPM
+	depends on POWER_SUPPLY
+	help
+	  Charge-pump manager bridging TCPM PPS/APDO to dual SC8561 pumps.
+
 endif # POWER_SUPPLY

@@ -577,6 +577,14 @@ static arm_lpae_iopte arm_lpae_prot_to_pte(struct arm_lpae_io_pgtable *data,
 	if (data->iop.fmt != ARM_MALI_LPAE)
 		pte |= ARM_LPAE_PTE_AF;
 
+	if (data->iop.fmt == ARM_64_LPAE_S1 &&
+	    (data->iop.cfg.quirks & IO_PGTABLE_QUIRK_ARM_MTK_PBHA)) {
+		u64 pbha = ((u32)prot & ARM_LPAE_PROT_PBHA_MASK) >>
+			   ARM_LPAE_PROT_PBHA_SHIFT;
+		if (pbha)
+			pte |= (pbha & 0xfULL) << 59;
+	}
+
 	return pte;
 }
 
@@ -1001,7 +1009,8 @@ arm_64_lpae_alloc_pgtable_s1(struct io_pgtable_cfg *cfg, void *cookie)
 			    IO_PGTABLE_QUIRK_ARM_TTBR1 |
 			    IO_PGTABLE_QUIRK_ARM_OUTER_WBWA |
 			    IO_PGTABLE_QUIRK_ARM_HD |
-			    IO_PGTABLE_QUIRK_NO_WARN))
+			    IO_PGTABLE_QUIRK_NO_WARN |
+			    IO_PGTABLE_QUIRK_ARM_MTK_PBHA))
 		return NULL;
 
 	data = arm_lpae_alloc_pgtable(cfg);

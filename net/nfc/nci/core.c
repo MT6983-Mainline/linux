@@ -536,6 +536,7 @@ static int nci_open_device(struct nci_dev *ndev)
 		set_bit(NCI_UP, &ndev->flags);
 		nci_clear_target_list(ndev);
 		atomic_set(&ndev->state, NCI_IDLE);
+		pr_info("MATISSE_NCI_STATE dev_up OK nci_ver=0x%x rf_ifs=%u\n", ndev->nci_ver, ndev->num_supported_rf_interfaces);
 	} else {
 		/* Init failed, cleanup */
 		skb_queue_purge(&ndev->cmd_q);

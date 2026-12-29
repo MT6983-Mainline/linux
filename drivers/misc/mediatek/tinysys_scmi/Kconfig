@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-2.0
+config MTK_TINYSYS_SCMI
+	bool "MediaTek Tinysys SCMI protocol driver"
+	depends on ARM_SCMI_PROTOCOL && MTK_TINYSYS_MBOX
+	help
+	  Support MediaTek vendor SCMI protocol 0x80 (tinysys) over SSPM
+	  mailbox, enabling features such as MMInfra HRE backup/restore.

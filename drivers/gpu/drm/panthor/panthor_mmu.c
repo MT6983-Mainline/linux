@@ -23,6 +23,7 @@
 #include <linux/io-pgtable.h>
 #include <linux/iommu.h>
 #include <linux/kmemleak.h>
+#include <linux/moduleparam.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/rwsem.h>
@@ -40,6 +41,10 @@
 #include "panthor_sched.h"
 
 #define MAX_AS_SLOTS			32
+
+static unsigned int gpu_slc_pbha = 6;
+module_param(gpu_slc_pbha, uint, 0644);
+MODULE_PARM_DESC(gpu_slc_pbha, "MTK SLC 4-bit PBHA for cached Panthor PTE[62:59] (0=disabled, 1..15=group)");
 
 struct panthor_vm;
 
@@ -1081,8 +1086,11 @@ static int flags_to_prot(u32 flags)
 	if (flags & DRM_PANTHOR_VM_BIND_OP_MAP_NOEXEC)
 		prot |= IOMMU_NOEXEC;
 
-	if (!(flags & DRM_PANTHOR_VM_BIND_OP_MAP_UNCACHED))
+	if (!(flags & DRM_PANTHOR_VM_BIND_OP_MAP_UNCACHED)) {
 		prot |= IOMMU_CACHE;
+		if (gpu_slc_pbha >= 1 && gpu_slc_pbha <= 15)
+			prot |= (gpu_slc_pbha & 0xfU) << ARM_LPAE_PROT_PBHA_SHIFT;
+	}
 
 	if (flags & DRM_PANTHOR_VM_BIND_OP_MAP_READONLY)
 		prot |= IOMMU_READ;
@@ -2911,6 +2919,7 @@ panthor_vm_create(struct panthor_device *ptdev, bool for_mcu,
 	refcount_set(&vm->as.active_cnt, 0);
 
 	pgtbl_cfg = (struct io_pgtable_cfg) {
+		.quirks		= IO_PGTABLE_QUIRK_ARM_MTK_PBHA,
 		.pgsize_bitmap	= ptdev->mmu_info.page_size_bitmap,
 		.ias		= va_bits,
 		.oas		= pa_bits,

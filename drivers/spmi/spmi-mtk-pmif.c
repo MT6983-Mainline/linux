@@ -21,6 +21,7 @@
 #define SWINF_WFVLDCLR	0x06
 
 #define GET_SWINF(x)	(((x) >> 1) & 0x7)
+#define GET_SWINFERR(x) (((x) >> 18) & 0x1)
 
 #define PMIF_CMD_REG_0		0
 #define PMIF_CMD_REG		1
@@ -349,6 +350,7 @@ static int pmif_spmi_read_cmd(struct spmi_controller *ctrl, u8 opc, u8 sid,
 	struct pmif *arb = to_mtk_pmif(ctrl);
 	struct ch_reg *inf_reg;
 	int ret;
+	u8 retry = 0;
 	u32 data, cmd;
 	unsigned long flags;
 
@@ -385,17 +387,35 @@ static int pmif_spmi_read_cmd(struct spmi_controller *ctrl, u8 opc, u8 sid,
 		return ret;
 	}
 
-	/* Send the command. */
 	cmd = (opc << 30) | (sid << 24) | ((len - 1) << 16) | addr;
-	pmif_writel(arb, pbus, cmd, inf_reg->ch_send);
+	do {
+		/* Send the command. */
+		pmif_writel(arb, pbus, cmd, inf_reg->ch_send);
 
-	/*
-	 * Wait for Software Interface FSM state to be WFVLDCLR,
-	 * read the data and clear the valid flag.
-	 */
-	ret = readl_poll_timeout_atomic(pbus->base + arb->data->regs[inf_reg->ch_sta],
-					data, GET_SWINF(data) == SWINF_WFVLDCLR,
-					PMIF_DELAY_US, PMIF_TIMEOUT_US);
+		/*
+		 * Wait for Software Interface FSM state to be WFVLDCLR or to
+		 * return an error.
+		 *
+		 * If this is WFVLDCLR, read the data and clear the valid flag;
+		 * If error or timeout, retry for a maximum of 3 times as a
+		 * workaround for an hardware issue.
+		 */
+		ret = readl_poll_timeout_atomic(pbus->base + arb->data->regs[inf_reg->ch_sta],
+						data,
+						GET_SWINF(data) == SWINF_WFVLDCLR ||
+						GET_SWINFERR(data),
+						PMIF_DELAY_US, PMIF_TIMEOUT_US / 2);
+		if (ret < 0)
+			continue;
+
+		if (GET_SWINFERR(data)) {
+			ret = -EIO;
+			continue;
+		}
+
+		break;
+	} while (++retry < 3);
+
 	if (ret < 0) {
 		raw_spin_unlock_irqrestore(&pbus->lock, flags);
 		dev_err(&ctrl->dev, "failed to wait for SWINF_WFVLDCLR\n");
@@ -471,46 +491,38 @@ static int pmif_spmi_write_cmd(struct spmi_controller *ctrl, u8 opc, u8 sid,
 	return 0;
 }
 
-static void mtk_spmi_handle_chained_irq(struct irq_desc *desc)
+static irqreturn_t mtk_spmi_rcs_irq_thread(int irq, void *data)
 {
-	struct pmif_bus *pbus = irq_desc_get_handler_data(desc);
-	struct irq_chip *chip = irq_desc_get_chip(desc);
+	struct pmif_bus *pbus = data;
 	struct pmif *arb = to_mtk_pmif(pbus->ctrl);
-	u8 regidx_min, regidx_max;
-	bool irq_handled = false;
 	unsigned int i;
 
-	regidx_min = pbus->irq_min_sid / 4;
-	regidx_min += SPMI_SLV_3_0_EINT;
-
-	regidx_max = pbus->irq_max_sid / 4;
-	regidx_max += SPMI_SLV_3_0_EINT;
-
-	chained_irq_enter(chip, desc);
-
-	for (i = regidx_min; i <= regidx_max; i++) {
+	for (i = SPMI_SLV_3_0_EINT; i <= SPMI_SLV_F_C_EINT; i++) {
 		u32 val = mtk_spmi_readl(arb, pbus, i);
+
+		if (!val)
+			continue;
+
+		mtk_spmi_writel(arb, pbus, val, i);
 
 		while (val) {
 			u8 bit = __ffs(val);
-			u8 bank = bit / 7;
+			u8 bank = bit / 8;
 			u8 sid = ((i - SPMI_SLV_3_0_EINT) * 4) + bank;
+			unsigned int virq;
 
 			val &= ~(PMIF_RCS_IRQ_MASK << (8 * bank));
 
-			/* Check if IRQs for this SID are enabled */
 			if (!(pbus->irq_en & BIT(sid)))
 				continue;
 
-			generic_handle_domain_irq_safe(pbus->dom, sid);
-			irq_handled = true;
+			virq = irq_find_mapping(pbus->dom, sid);
+			if (virq)
+				handle_nested_irq(virq);
 		}
 	}
 
-	if (!irq_handled)
-		handle_bad_irq(desc);
-
-	chained_irq_exit(chip, desc);
+	return IRQ_HANDLED;
 }
 
 static void mtk_spmi_rcs_irq_eoi(struct irq_data *d)
@@ -576,7 +588,8 @@ static int mtk_spmi_rcs_irq_translate(struct irq_domain *d, struct irq_fwspec *f
 	 * hence that must be read from the SPMI device's registers.
 	 */
 	*out_hwirq = intspec[0];
-	*out_type = intspec[2] & IRQ_TYPE_SENSE_MASK;
+	*out_type = (fwspec->param_count >= 3) ?
+		    (intspec[2] & IRQ_TYPE_SENSE_MASK) : IRQ_TYPE_LEVEL_HIGH;
 
 	if (pbus->irq_min_sid > intspec[0])
 		pbus->irq_min_sid = intspec[0];
@@ -612,7 +625,8 @@ static int mtk_spmi_rcs_irq_alloc(struct irq_domain *d, unsigned int virq,
 		irq_set_lockdep_class(virq, &mtk_spmi_rcs_irqlock_class,
 				      &mtk_spmi_rcs_irqreq_class);
 		irq_domain_set_info(d, virq, hwirq, &mtk_spmi_rcs_irq_chip,
-				    pbus, handle_level_irq, NULL, NULL);
+				    pbus, handle_simple_irq, NULL, NULL);
+		irq_set_nested_thread(virq, 1);
 	}
 
 	return 0;
@@ -644,6 +658,18 @@ static const struct pmif_data mt8196_pmif_arb = {
 	.num_spmi_buses = 2,
 };
 
+/*
+ * MT6895 uses the same PMIF + SPMI master register layout as MT8195
+ * (verified against the downstream mt6895 tree: mt6xxx_regs == mt8195_regs,
+ * mt6853_spmi_regs == mt8195_spmi_regs, soc_chan == 2 -> swinf_ch_start 0x0a).
+ */
+static const struct pmif_data mt6895_pmif_arb = {
+	.regs = mt8195_regs,
+	.spmimst_regs = mt8195_spmi_regs,
+	.soc_chan = 2,
+	.spmi_ver = 2,
+};
+
 static int mtk_spmi_irq_init(struct device_node *node,
 			     const struct pmif_data *pdata,
 			     struct pmif_bus *pbus)
@@ -657,7 +683,13 @@ static int mtk_spmi_irq_init(struct device_node *node,
 		return 0;
 	}
 
-	pbus->irq = of_irq_get_byname(node, "rcs");
+	/*
+	 * Upstream has used "rcs" as the SPMI interrupt name; the xaga
+	 * downstream DT uses "rcs_irq" for the PMIC INT line. Accept both.
+	 */
+	pbus->irq = of_irq_get_byname(node, "rcs_irq");
+	if (pbus->irq == -EINVAL || pbus->irq == -ENODATA)
+		pbus->irq = of_irq_get_byname(node, "rcs");
 	if (pbus->irq <= 0)
 		return pbus->irq ? : -ENXIO;
 
@@ -678,7 +710,6 @@ static void mtk_spmi_irq_remove(struct pmif_bus *pbus)
 	if (!pbus->dom)
 		return;
 
-	irq_set_chained_handler_and_data(pbus->irq, NULL, NULL);
 	irq_domain_remove(pbus->dom);
 }
 
@@ -726,9 +757,11 @@ static int mtk_spmi_bus_probe(struct platform_device *pdev,
 	for (i = 0; i < pbus->nclks; i++) {
 		pbus->clks[i].id = pmif_clock_names[i];
 		pbus->clks[i].clk = of_clk_get_by_name(node, pbus->clks[i].id);
-		if (IS_ERR(pbus->clks[i].clk))
+		if (IS_ERR(pbus->clks[i].clk)) {
+			clk_bulk_put(i, pbus->clks);
 			return dev_err_probe(&pdev->dev, PTR_ERR(pbus->clks[i].clk),
 					     "Failed to get clocks\n");
+		}
 	}
 
 	err = clk_bulk_prepare_enable(pbus->nclks, pbus->clks);
@@ -755,8 +788,13 @@ static int mtk_spmi_bus_probe(struct platform_device *pdev,
 	if (err)
 		goto err_remove_irq;
 
-	if (pbus->dom)
-		irq_set_chained_handler_and_data(pbus->irq, mtk_spmi_handle_chained_irq, pbus);
+	if (pbus->dom) {
+		err = devm_request_threaded_irq(&pdev->dev, pbus->irq, NULL,
+						mtk_spmi_rcs_irq_thread,
+						IRQF_ONESHOT, "spmi-rcs", pbus);
+		if (err)
+			goto err_remove_irq;
+	}
 
 	return 0;
 
@@ -789,6 +827,13 @@ static int mtk_spmi_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, arb);
 
+	chan_offset = PMIF_CHAN_OFFSET * arb->data->soc_chan;
+	arb->chan.ch_sta = PMIF_SWINF_0_STA + chan_offset;
+	arb->chan.wdata = PMIF_SWINF_0_WDATA_31_0 + chan_offset;
+	arb->chan.rdata = PMIF_SWINF_0_RDATA_31_0 + chan_offset;
+	arb->chan.ch_send = PMIF_SWINF_0_ACC + chan_offset;
+	arb->chan.ch_rdy = PMIF_SWINF_0_VLD_CLR + chan_offset;
+
 	if (!arb->data->num_spmi_buses) {
 		ret = mtk_spmi_bus_probe(pdev, node, arb->data, &arb->bus[cur_bus]);
 		if (ret)
@@ -805,13 +850,6 @@ static int mtk_spmi_probe(struct platform_device *pdev)
 			cur_bus++;
 		}
 	}
-
-	chan_offset = PMIF_CHAN_OFFSET * arb->data->soc_chan;
-	arb->chan.ch_sta = PMIF_SWINF_0_STA + chan_offset;
-	arb->chan.wdata = PMIF_SWINF_0_WDATA_31_0 + chan_offset;
-	arb->chan.rdata = PMIF_SWINF_0_RDATA_31_0 + chan_offset;
-	arb->chan.ch_send = PMIF_SWINF_0_ACC + chan_offset;
-	arb->chan.ch_rdy = PMIF_SWINF_0_VLD_CLR + chan_offset;
 
 	return 0;
 }
@@ -844,6 +882,12 @@ static const struct of_device_id mtk_spmi_match_table[] = {
 	}, {
 		.compatible = "mediatek,mt8196-spmi",
 		.data = &mt8196_pmif_arb,
+	}, {
+		.compatible = "mediatek,mt6895-spmi",
+		.data = &mt6895_pmif_arb,
+	}, {
+		.compatible = "mediatek,mt6983-spmi",
+		.data = &mt6895_pmif_arb,
 	}, {
 		/* sentinel */
 	},

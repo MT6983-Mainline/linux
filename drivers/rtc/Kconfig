@@ -1946,6 +1946,13 @@ config RTC_DRV_MT2712
 	  This drive can also be built as a module. If so, the module
 	  will be called rtc-mt2712.
 
+config RTC_DRV_MT6685
+	bool "MediaTek MT6685 SPMI RTC"
+	depends on SPMI
+	help
+	  Support the MediaTek MT6685 Clock IC RTC over SPMI for timekeeping
+	  and alarm wakeup from suspend-to-idle.
+
 config RTC_DRV_MT6397
 	tristate "MediaTek PMIC based RTC"
 	depends on MFD_MT6397 || COMPILE_TEST

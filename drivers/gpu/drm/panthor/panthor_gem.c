@@ -1565,6 +1565,8 @@ out:
 	return SHRINK_STOP;
 }
 
+static bool panthor_disable_shrinker = true;
+
 int panthor_gem_shrinker_init(struct panthor_device *ptdev)
 {
 	struct shrinker *shrinker;
@@ -1579,6 +1581,9 @@ int panthor_gem_shrinker_init(struct panthor_device *ptdev)
 	fs_reclaim_acquire(GFP_KERNEL);
 	might_lock(&ptdev->base.gem_lru_mutex);
 	fs_reclaim_release(GFP_KERNEL);
+
+	if (panthor_disable_shrinker)
+		return 0;
 
 	shrinker = shrinker_alloc(0, "drm-panthor-gem");
 	if (!shrinker)

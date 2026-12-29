@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config SND_SOC_ET7480
+	tristate "ET7480 USB Type-C analog audio switch"
+	depends on I2C
+	select REGMAP_I2C
+	help
+	  Driver for the ET7480 USB-C analog audio switch used on
+	  Xiaomi Redmi K50 Pro (matisse / MT6983).

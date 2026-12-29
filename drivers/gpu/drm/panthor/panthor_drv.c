@@ -9,7 +9,9 @@
 
 #include <linux/list.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/of_platform.h>
+#include <linux/soc/mediatek/mt6895_gpueb.h>
 #include <linux/pagemap.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
@@ -929,6 +931,11 @@ static void panthor_query_group_priorities_info(struct drm_file *file,
 	}
 }
 
+static bool panthor_g710_as_g610 = true;
+module_param_named(g710_as_g610, panthor_g710_as_g610, bool, 0644);
+MODULE_PARM_DESC(g710_as_g610,
+		 "Report Mali-G710 (0xa862) as Mali-G610 (0xa867) in DEV_QUERY_GPU_INFO for Mesa compatibility");
+
 static int panthor_ioctl_dev_query(struct drm_device *ddev, void *data, struct drm_file *file)
 {
 	struct panthor_device *ptdev = container_of(ddev, struct panthor_device, base);
@@ -965,8 +972,19 @@ static int panthor_ioctl_dev_query(struct drm_device *ddev, void *data, struct d
 	}
 
 	switch (args->type) {
-	case DRM_PANTHOR_DEV_QUERY_GPU_INFO:
-		return PANTHOR_UOBJ_SET(args->pointer, args->size, ptdev->gpu_info);
+	case DRM_PANTHOR_DEV_QUERY_GPU_INFO: {
+		struct drm_panthor_gpu_info gpu_info = ptdev->gpu_info;
+
+		/*
+		 * 部分发行版 Mesa（如 Arch Linux ARM 26.3.1）的 pan_models 表仅收录
+		 * Mali-G610 (0xa867)，未包含同代 Valhall v10 的 Mali-G710 (0xa862)。
+		 * 仅在用户态查询副本中转换 PRODUCT_MAJOR（0x2 -> 0x7），不改动真实硬件标识。
+		 */
+		if (panthor_g710_as_g610 && (gpu_info.gpu_id >> 16) == 0xa862)
+			gpu_info.gpu_id = (gpu_info.gpu_id & ~0x000f0000U) | 0x00070000U;
+
+		return PANTHOR_UOBJ_SET(args->pointer, args->size, gpu_info);
+	}
 
 	case DRM_PANTHOR_DEV_QUERY_CSIF_INFO:
 		return PANTHOR_UOBJ_SET(args->pointer, args->size, ptdev->csif_info);
@@ -1838,6 +1856,24 @@ static void panthor_remove(struct platform_device *pdev)
 	panthor_device_unplug(ptdev);
 }
 
+static void panthor_shutdown(struct platform_device *pdev)
+{
+	struct panthor_device *ptdev = platform_get_drvdata(pdev);
+
+	if (ptdev)
+		panthor_device_unplug(ptdev);
+
+#if IS_ENABLED(CONFIG_MTK_GPUEB)
+	if ((of_machine_is_compatible("mediatek,mt6895") ||
+	     of_machine_is_compatible("mediatek,mt6983")) &&
+	    mt6895_gpueb_available()) {
+		int ret = mt6895_gpueb_power_control(false);
+
+		pr_info("MATISSE-PANTHOR: shutdown gpueb power_off ret=%d\n", ret);
+	}
+#endif
+}
+
 static ssize_t profiling_show(struct device *dev,
 			      struct device_attribute *attr,
 			      char *buf)
@@ -1897,6 +1933,7 @@ static DEFINE_RUNTIME_DEV_PM_OPS(panthor_pm_ops,
 static struct platform_driver panthor_driver = {
 	.probe = panthor_probe,
 	.remove = panthor_remove,
+	.shutdown = panthor_shutdown,
 	.driver = {
 		.name = "panthor",
 		.pm = pm_ptr(&panthor_pm_ops),
@@ -1941,7 +1978,7 @@ err_mmu_pt_cache_fini:
 	panthor_mmu_pt_cache_fini();
 	return ret;
 }
-module_init(panthor_init);
+late_initcall_sync(panthor_init);
 
 static void __exit panthor_exit(void)
 {

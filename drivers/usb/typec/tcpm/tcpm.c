@@ -18,8 +18,11 @@
 #include <linux/mutex.h>
 #include <linux/power_supply.h>
 #include <linux/proc_fs.h>
+#include <crypto/sha2.h>
 #include <linux/property.h>
+#include <linux/random.h>
 #include <linux/sched/clock.h>
+#include <linux/unaligned.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
@@ -35,6 +38,8 @@
 #include <linux/usb/typec_altmode.h>
 
 #include <uapi/linux/sched/types.h>
+
+#include "tcpm_mipd.h"
 
 #define FOREACH_STATE(S)			\
 	S(INVALID_STATE),			\
@@ -539,6 +544,19 @@ struct tcpm_port {
 	struct kthread_work enable_frs;
 	struct hrtimer vdm_discovery_timer;
 	struct kthread_work vdm_discovery_work;
+	struct hrtimer mipd_timer;
+	struct kthread_work mipd_work;
+	bool mipd_seen_svid;
+	bool mipd_active;
+	bool mipd_done;
+	bool mipd_verified;
+	u8 mipd_step;
+	u8 mipd_key_idx;
+	u8 mipd_busy_retries;
+	u32 mipd_version;
+	u32 mipd_adapter_id;
+	u8 mipd_rand[16];
+	u8 mipd_reauth[16];
 	bool state_machine_running;
 	/* Set to true when VDM State Machine has following actions. */
 	bool vdm_sm_running;
@@ -640,6 +658,13 @@ struct tcpm_port {
 
 	/* port belongs to a self powered device */
 	bool self_powered;
+
+	/*
+	 * XAGA/MATISSE quirk: some legacy supplies/cables pull both CC lines up,
+	 * which the spec calls a debug accessory. Prefer the sink attach
+	 * so the phone still charges from them.
+	 */
+	bool no_debug_accessory;
 
 	/* Sink FRS */
 	enum frs_typec_current new_source_frs_current;
@@ -1770,6 +1795,17 @@ static void mod_vdm_discovery_delayed_work(struct tcpm_port *port, unsigned int 
 	}
 }
 
+static void mod_mipd_delayed_work(struct tcpm_port *port, unsigned int delay_ms)
+{
+	if (delay_ms) {
+		hrtimer_start(&port->mipd_timer, ms_to_ktime(delay_ms), HRTIMER_MODE_REL);
+	} else {
+		hrtimer_cancel(&port->mipd_timer);
+		if (port->wq)
+			kthread_queue_work(port->wq, &port->mipd_work);
+	}
+}
+
 static void tcpm_set_state(struct tcpm_port *port, enum tcpm_state state,
 			   unsigned int delay_ms)
 {
@@ -2146,6 +2182,11 @@ static bool svdm_consume_svids(struct tcpm_port *port, const u32 *p, int cnt,
 
 		pmdata->svids[pmdata->nsvids++] = svid;
 		tcpm_log(port, "SVID %d: 0x%x", pmdata->nsvids, svid);
+		if (rx_sop_type == TCPC_TX_SOP && svid == USB_SID_XIAOMI && !port->mipd_seen_svid) {
+			port->mipd_seen_svid = true;
+			port->mipd_busy_retries = 0;
+			mod_mipd_delayed_work(port, 150);
+		}
 
 		svid = p[i] & 0xffff;
 		if (!svid)
@@ -2156,6 +2197,11 @@ static bool svdm_consume_svids(struct tcpm_port *port, const u32 *p, int cnt,
 
 		pmdata->svids[pmdata->nsvids++] = svid;
 		tcpm_log(port, "SVID %d: 0x%x", pmdata->nsvids, svid);
+		if (rx_sop_type == TCPC_TX_SOP && svid == USB_SID_XIAOMI && !port->mipd_seen_svid) {
+			port->mipd_seen_svid = true;
+			port->mipd_busy_retries = 0;
+			mod_mipd_delayed_work(port, 150);
+		}
 	}
 
 	/*
@@ -2661,7 +2707,12 @@ static int tcpm_pd_svdm(struct tcpm_port *port, struct typec_altmode *adev,
 				if (rx_sop_type == TCPC_TX_SOP) {
 					tcpm_update_vdm_discovery_state(port,
 							VDM_DISCOVERY_PARTNER_SVIDS);
-					if (modep->nsvids && supports_modal(port)) {
+					if (modep->nsvids == 1 &&
+					    modep->svids[0] == USB_SID_XIAOMI) {
+						/* 小米 Mi-PD 充电头仅走 UVDM 认证，不支持标准 Discover Modes */
+						tcpm_update_vdm_discovery_state(port,
+								VDM_DISCOVERY_COMPLETE);
+					} else if (modep->nsvids && supports_modal(port)) {
 						response[0] = VDO(modep->svids[0], 1, svdm_version,
 								CMD_DISCOVER_MODES);
 						rlen = 1;
@@ -2772,6 +2823,221 @@ static int tcpm_pd_svdm(struct tcpm_port *port, struct typec_altmode *adev,
 	return rlen;
 }
 
+static int tcpm_pd_send_control(struct tcpm_port *port,
+				enum pd_ctrl_msg_type type,
+				enum tcpm_transmit_type tx_sop_type);
+
+static void tcpm_mipd_send_step(struct tcpm_port *port)
+{
+	u32 hdr = MIPD_UVDM_HDR(port->mipd_step);
+	u32 vdos[4] = { };
+	int cnt = 0;
+	int i;
+
+	switch (port->mipd_step) {
+	case MIPD_CMD_CHARGER_VERSION:
+	case MIPD_CMD_CHARGER_VOLTAGE:
+	case MIPD_CMD_CHARGER_TEMP:
+		cnt = 0;
+		break;
+	case MIPD_CMD_SESSION_SEED:
+		for (i = 0; i < 4; i++)
+			vdos[i] = get_unaligned_be32(&mipd_session_seeds[port->mipd_key_idx][i * 4]);
+		cnt = 4;
+		break;
+	case MIPD_CMD_AUTHENTICATION:
+		get_random_bytes(port->mipd_rand, sizeof(port->mipd_rand));
+		for (i = 0; i < 4; i++)
+			vdos[i] = get_unaligned_be32(&port->mipd_rand[i * 4]);
+		cnt = 4;
+		break;
+	case MIPD_CMD_VERIFIED:
+		vdos[0] = port->mipd_verified ? 0x00000001u : 0x00000000u;
+		cnt = 1;
+		break;
+	case MIPD_CMD_REMOVE_COMPENSATION:
+		vdos[0] = 0x00000000u;
+		cnt = 1;
+		break;
+	case MIPD_CMD_REVERSE_AUTHEN:
+		for (i = 0; i < 4; i++)
+			vdos[i] = get_unaligned_be32(&port->mipd_reauth[i * 4]);
+		cnt = 4;
+		break;
+	default:
+		port->mipd_active = false;
+		port->mipd_done = true;
+		return;
+	}
+
+	tcpm_log(port, "MiPD TX: step=%u hdr=0x%08x cnt=%d", port->mipd_step, hdr, cnt);
+	tcpm_queue_vdm(port, hdr, vdos, cnt, TCPC_TX_SOP);
+	mod_mipd_delayed_work(port, 600);
+}
+
+static void tcpm_mipd_finish(struct tcpm_port *port)
+{
+	hrtimer_cancel(&port->mipd_timer);
+	port->mipd_active = false;
+	port->mipd_done = true;
+	port->vdm_sm_running = false;
+	port->vdm_state = VDM_STATE_DONE;
+
+	if (port->mipd_verified) {
+		dev_info(port->dev,
+			 "MiPD 0x2717 handshake verified (adapter_id=0x%04x, ver=0x%x), requesting Source_Caps\n",
+			 port->mipd_adapter_id, port->mipd_version);
+		if (tcpm_ams_start(port, GET_SOURCE_CAPABILITIES) == 0) {
+			if (tcpm_pd_send_control(port, PD_CTRL_GET_SOURCE_CAP,
+						 TCPC_TX_SOP)) {
+				tcpm_log(port, "MiPD: GET_SOURCE_CAP send failed");
+				tcpm_ams_finish(port);
+			} else {
+				tcpm_log(port, "MiPD: GET_SOURCE_CAP sent");
+			}
+		} else {
+			tcpm_log(port, "MiPD: GET_SOURCE_CAP AMS busy");
+		}
+	}
+}
+
+static void tcpm_mipd_handle_uvdm(struct tcpm_port *port, const u32 *p, int cnt)
+{
+	u32 cmd = MIPD_UVDM_HDR_CMD(p[0]);
+	u8 mac[32];
+	bool match = true;
+	int i;
+
+	hrtimer_cancel(&port->mipd_timer);
+	port->vdm_sm_running = false;
+	port->vdm_state = VDM_STATE_DONE;
+
+	tcpm_log(port, "MiPD RX: cmd=%u cnt=%d vdo1=0x%08x",
+		 cmd, cnt, cnt >= 2 ? p[1] : 0);
+
+	if (!port->mipd_active || port->mipd_done)
+		return;
+
+	switch (cmd) {
+	case MIPD_CMD_CHARGER_VERSION:
+		if (cnt >= 2)
+			port->mipd_version = p[1];
+		port->mipd_step = MIPD_CMD_CHARGER_VOLTAGE;
+		break;
+	case MIPD_CMD_CHARGER_VOLTAGE:
+		port->mipd_step = MIPD_CMD_CHARGER_TEMP;
+		break;
+	case MIPD_CMD_CHARGER_TEMP:
+		port->mipd_step = MIPD_CMD_SESSION_SEED;
+		break;
+	case MIPD_CMD_SESSION_SEED:
+		port->mipd_step = MIPD_CMD_AUTHENTICATION;
+		break;
+	case MIPD_CMD_AUTHENTICATION:
+		if (cnt >= 5) {
+			mipd_compute_hmac(port->mipd_key_idx, port->mipd_rand,
+					  port->mipd_adapter_id, mac);
+			for (i = 0; i < 4; i++) {
+				if (p[i + 1] != get_unaligned_be32(&mac[i * 4]))
+					match = false;
+			}
+			if (match) {
+				port->mipd_verified = true;
+				memcpy(port->mipd_reauth, &mac[16], 16);
+				tcpm_log(port, "MiPD: digest verified OK (id=0x%04x, ver=0x%x)",
+					 port->mipd_adapter_id, port->mipd_version);
+			} else {
+				port->mipd_verified = false;
+				tcpm_log(port, "MiPD: digest mismatch id=0x%04x key=%u rx=%08x%08x%08x%08x exp=%08x%08x%08x%08x",
+					 port->mipd_adapter_id, port->mipd_key_idx,
+					 p[1], p[2], p[3], p[4],
+					 get_unaligned_be32(&mac[0]),
+					 get_unaligned_be32(&mac[4]),
+					 get_unaligned_be32(&mac[8]),
+					 get_unaligned_be32(&mac[12]));
+			}
+			memzero_explicit(mac, sizeof(mac));
+		} else {
+			port->mipd_verified = false;
+			tcpm_log(port, "MiPD: AUTH reply too short cnt=%d", cnt);
+		}
+		port->mipd_step = MIPD_CMD_VERIFIED;
+		break;
+	case MIPD_CMD_VERIFIED:
+		port->mipd_step = MIPD_CMD_REMOVE_COMPENSATION;
+		break;
+	case MIPD_CMD_REMOVE_COMPENSATION:
+		if (port->mipd_verified && port->mipd_version != 2) {
+			port->mipd_step = MIPD_CMD_REVERSE_AUTHEN;
+			break;
+		}
+		tcpm_mipd_finish(port);
+		return;
+	case MIPD_CMD_REVERSE_AUTHEN:
+		tcpm_log(port, "MiPD: reverse auth result=0x%08x",
+			 cnt >= 2 ? p[1] : 0);
+		tcpm_mipd_finish(port);
+		return;
+	default:
+		tcpm_mipd_finish(port);
+		return;
+	}
+
+	tcpm_mipd_send_step(port);
+}
+
+static void tcpm_mipd_work(struct kthread_work *work)
+{
+	struct tcpm_port *port = container_of(work, struct tcpm_port, mipd_work);
+
+	mutex_lock(&port->lock);
+	if (!port->attached || port->pwr_role != TYPEC_SINK || port->mipd_done)
+		goto unlock;
+
+	if (port->mipd_active) {
+		tcpm_log(port, "MiPD: step %u timed out", port->mipd_step);
+		port->mipd_active = false;
+		port->mipd_done = true;
+		port->vdm_sm_running = false;
+		port->vdm_state = VDM_STATE_DONE;
+		goto unlock;
+	}
+
+	if (port->state != SNK_READY || port->vdm_sm_running || port->ams != NONE_AMS) {
+		if (port->mipd_busy_retries < 15) {
+			port->mipd_busy_retries++;
+			mod_mipd_delayed_work(port, 100);
+		} else {
+			tcpm_log(port, "MiPD: aborted, port busy (state=%s ams=%s)",
+				 tcpm_states[port->state], tcpm_ams_str[port->ams]);
+			port->mipd_done = true;
+		}
+		goto unlock;
+	}
+
+	port->mipd_adapter_id = port->partner_ident.product & 0xffff;
+	port->mipd_key_idx = get_random_u32_below(MIPD_KEY_COUNT);
+	port->mipd_verified = false;
+	port->mipd_version = 0;
+	port->mipd_active = true;
+	port->mipd_step = MIPD_CMD_CHARGER_VERSION;
+	tcpm_log(port, "MiPD: start handshake (adapter_id=0x%04x key=%u)",
+		 port->mipd_adapter_id, port->mipd_key_idx);
+	tcpm_mipd_send_step(port);
+
+unlock:
+	mutex_unlock(&port->lock);
+}
+
+static enum hrtimer_restart mipd_timer_handler(struct hrtimer *timer)
+{
+	struct tcpm_port *port = container_of(timer, struct tcpm_port, mipd_timer);
+
+	if (port->registered)
+		kthread_queue_work(port->wq, &port->mipd_work);
+	return HRTIMER_NORESTART;
+}
+
 static void tcpm_pd_handle_msg(struct tcpm_port *port,
 			       enum pd_msg_request message,
 			       enum tcpm_ams ams);
@@ -2822,6 +3088,9 @@ static void tcpm_handle_vdm_request(struct tcpm_port *port,
 		port->vdm_sm_running = true;
 		rlen = tcpm_pd_svdm(port, adev, p, cnt, response, &adev_action,
 				    rx_sop_type, &response_tx_sop_type);
+	} else if (!PD_VDO_SVDM(p[0]) && PD_VDO_VID(p[0]) == USB_SID_XIAOMI) {
+		tcpm_mipd_handle_uvdm(port, p, cnt);
+		return;
 	} else {
 		if (port->negotiated_rev >= PD_REV30)
 			tcpm_pd_handle_msg(port, PD_MSG_CTRL_NOT_SUPP, NONE_AMS);
@@ -2922,8 +3191,11 @@ static unsigned int vdm_ready_timeout(u32 vdm_hdr)
 	int cmd = PD_VDO_CMD(vdm_hdr);
 
 	/* its not a structured VDM command */
-	if (!PD_VDO_SVDM(vdm_hdr))
+	if (!PD_VDO_SVDM(vdm_hdr)) {
+		if (PD_VDO_VID(vdm_hdr) == USB_SID_XIAOMI)
+			return 500;
 		return PD_T_VDM_UNSTRUCTURED;
+	}
 
 	switch (PD_VDO_CMDT(vdm_hdr)) {
 	case CMDT_INIT:
@@ -3920,9 +4192,12 @@ static void tcpm_pd_ctrl_request(struct tcpm_port *port,
 			port->pps_data.min_volt = port->pps_data.req_min_volt;
 			port->pps_data.max_volt = port->pps_data.req_max_volt;
 			port->pps_data.max_curr = port->pps_data.req_max_curr;
-			port->req_supply_voltage = port->pps_data.req_out_volt;
-			port->req_current_limit = port->pps_data.req_op_curr;
-			power_supply_changed(port->psy);
+			if (port->req_supply_voltage != port->pps_data.req_out_volt ||
+			    port->req_current_limit != port->pps_data.req_op_curr) {
+				port->req_supply_voltage = port->pps_data.req_out_volt;
+				port->req_current_limit = port->pps_data.req_op_curr;
+				power_supply_changed(port->psy);
+			}
 			tcpm_set_state(port, SNK_TRANSITION_SINK, 0);
 			break;
 		case SNK_NEGOTIATE_SPR_AVS_CAPABILITIES:
@@ -4100,15 +4375,28 @@ static void tcpm_pd_ext_msg_request(struct tcpm_port *port,
 
 	switch (type) {
 	case PD_EXT_STATUS:
-	case PD_EXT_PPS_STATUS:
 		if (port->ams == GETTING_SOURCE_SINK_STATUS) {
 			tcpm_ams_finish(port);
 			tcpm_set_state(port, ready_state(port), 0);
 		} else {
-			/* unexpected Status or PPS_Status Message */
+			/* unexpected Status Message */
 			tcpm_pd_handle_state(port, port->pwr_role == TYPEC_SOURCE ?
 					     SRC_SOFT_RESET_WAIT_SNK_TX : SNK_SOFT_RESET,
 					     NONE_AMS, 0);
+		}
+		break;
+	case PD_EXT_PPS_STATUS:
+		if (port->ams == GETTING_SOURCE_SINK_STATUS) {
+			tcpm_ams_finish(port);
+			tcpm_set_state(port, ready_state(port), 0);
+		} else if (port->pps_data.active) {
+			/*
+			 * Response to our Get_PPS_Status poll. The PPS
+			 * contract is healthy; do not soft-reset here.
+			 */
+			tcpm_log(port, "PPS_Status received");
+		} else {
+			tcpm_log(port, "unexpected PPS_Status ignored");
 		}
 		break;
 	case PD_EXT_GET_BATT_STATUS:
@@ -5149,6 +5437,12 @@ static void tcpm_reset_port(struct tcpm_port *port)
 	port->in_ams = false;
 	port->ams = NONE_AMS;
 	port->vdm_sm_running = false;
+	hrtimer_cancel(&port->mipd_timer);
+	port->mipd_seen_svid = false;
+	port->mipd_active = false;
+	port->mipd_done = false;
+	port->mipd_verified = false;
+	port->mipd_step = 0;
 	tcpm_update_vdm_discovery_state(port, VDM_DISCOVERY_UNKNOWN);
 	mod_vdm_discovery_cancel_delayed_work(port);
 	tcpm_unregister_altmodes(port);
@@ -5685,7 +5979,7 @@ static void run_state_machine(struct tcpm_port *port)
 			tcpm_set_state(port, SRC_UNATTACHED, PD_T_DRP_SRC);
 		break;
 	case SNK_ATTACH_WAIT:
-		if (tcpm_port_is_debug_sink(port))
+		if (tcpm_port_is_debug_sink(port) && !port->no_debug_accessory)
 			tcpm_set_state(port, DEBUG_ACC_ATTACHED,
 				       PD_T_CC_DEBOUNCE);
 		else if (tcpm_port_is_audio(port))
@@ -5694,7 +5988,9 @@ static void run_state_machine(struct tcpm_port *port)
 		else if ((port->cc1 == TYPEC_CC_OPEN &&
 		     port->cc2 != TYPEC_CC_OPEN) ||
 		    (port->cc1 != TYPEC_CC_OPEN &&
-		     port->cc2 == TYPEC_CC_OPEN))
+		     port->cc2 == TYPEC_CC_OPEN) ||
+		    (port->no_debug_accessory &&
+		     tcpm_port_is_debug_sink(port)))
 			tcpm_set_state(port, SNK_DEBOUNCED,
 				       port->timings.cc_debounce_time);
 		else if (tcpm_port_is_disconnected(port))
@@ -5705,7 +6001,7 @@ static void run_state_machine(struct tcpm_port *port)
 		if (tcpm_port_is_disconnected(port))
 			tcpm_set_state(port, SNK_UNATTACHED,
 				       PD_T_PD_DEBOUNCE);
-		else if (tcpm_port_is_debug_sink(port))
+		else if (tcpm_port_is_debug_sink(port) && !port->no_debug_accessory)
 			tcpm_set_state(port, DEBUG_ACC_ATTACHED,
 				       PD_T_CC_DEBOUNCE);
 		else if (tcpm_port_is_audio(port))
@@ -6034,6 +6330,14 @@ static void run_state_machine(struct tcpm_port *port)
 		} else {
 			tcpm_update_vdm_discovery_state(port, VDM_DISCOVERY_COMPLETE);
 		}
+
+		/*
+		 * Some PPS sources only return PPS status when polled and
+		 * hard-reset the contract if the sink stays silent. Poll
+		 * while PPS is active, returning to SNK_READY between polls.
+		 */
+		if (port->pps_data.active)
+			tcpm_set_state(port, GET_PPS_STATUS_SEND, 4000);
 
 		power_supply_changed(port->psy);
 		break;
@@ -7287,8 +7591,9 @@ static void tcpm_vdm_discovery_work(struct kthread_work *work)
 	if (port->vdm_discovery_state == VDM_DISCOVERY_COMPLETE)
 		goto unlock;
 
-	/* Retry if the port is not idle */
-	if (!tcpm_can_send_vdm(port->state) || port->vdm_sm_running) {
+	/* Retry if the port is not idle or MiPD UVDM handshake is active */
+	if (!tcpm_can_send_vdm(port->state) || port->vdm_sm_running ||
+	    port->mipd_active || port->vdm_state > VDM_STATE_DONE) {
 		mod_vdm_discovery_delayed_work(port, SEND_DISCOVERY_VDM_RETRY_MS);
 		goto unlock;
 	}
@@ -7357,7 +7662,10 @@ static void tcpm_vdm_discovery_work(struct kthread_work *work)
 	 * 2. The vdm_discovery_state will move to VDM_DISCOVERY_COMPLETE otherwise.
 	 */
 	case VDM_DISCOVERY_PARTNER_SVIDS:
-		if (modep->nsvids && supports_modal(port)) {
+		if (modep->nsvids == 1 && modep->svids[0] == USB_SID_XIAOMI) {
+			tcpm_update_vdm_discovery_state(port, VDM_DISCOVERY_COMPLETE);
+			goto unlock;
+		} else if (modep->nsvids && supports_modal(port)) {
 			msg[0] = VDO(modep->svids[0], 1, svdm_version, CMD_DISCOVER_MODES);
 		} else {
 			tcpm_update_vdm_discovery_state(port, VDM_DISCOVERY_COMPLETE);
@@ -8533,12 +8841,7 @@ static void tcpm_fw_get_pd_revision(struct tcpm_port *port, struct fwnode_handle
 }
 
 /* Power Supply access to expose source power information */
-enum tcpm_psy_online_states {
-	TCPM_PSY_OFFLINE = 0,
-	TCPM_PSY_FIXED_ONLINE,
-	TCPM_PSY_PPS_ONLINE,
-	TCPM_PSY_SPR_AVS_ONLINE,
-};
+/* enum tcpm_psy_online_states lives in include/linux/usb/tcpm.h */
 
 static enum power_supply_property tcpm_psy_props[] = {
 	POWER_SUPPLY_PROP_USB_TYPE,
@@ -8864,6 +9167,8 @@ struct tcpm_port *tcpm_register_port(struct device *dev, struct tcpc_dev *tcpc)
 
 	port->dev = dev;
 	port->tcpc = tcpc;
+	port->no_debug_accessory =
+		device_property_read_bool(dev, "tcpm,no-debug-accessory");
 
 	mutex_init(&port->lock);
 	mutex_init(&port->swap_lock);
@@ -8878,6 +9183,7 @@ struct tcpm_port *tcpm_register_port(struct device *dev, struct tcpc_dev *tcpc)
 	kthread_init_work(&port->event_work, tcpm_pd_event_handler);
 	kthread_init_work(&port->enable_frs, tcpm_enable_frs_work);
 	kthread_init_work(&port->vdm_discovery_work, tcpm_vdm_discovery_work);
+	kthread_init_work(&port->mipd_work, tcpm_mipd_work);
 	hrtimer_setup(&port->state_machine_timer, state_machine_timer_handler, CLOCK_MONOTONIC,
 		      HRTIMER_MODE_REL);
 	hrtimer_setup(&port->vdm_state_machine_timer, vdm_state_machine_timer_handler,
@@ -8885,6 +9191,8 @@ struct tcpm_port *tcpm_register_port(struct device *dev, struct tcpc_dev *tcpc)
 	hrtimer_setup(&port->enable_frs_timer, enable_frs_timer_handler, CLOCK_MONOTONIC,
 		      HRTIMER_MODE_REL);
 	hrtimer_setup(&port->vdm_discovery_timer, vdm_discovery_timer_handler, CLOCK_MONOTONIC,
+		      HRTIMER_MODE_REL);
+	hrtimer_setup(&port->mipd_timer, mipd_timer_handler, CLOCK_MONOTONIC,
 		      HRTIMER_MODE_REL);
 
 	spin_lock_init(&port->pd_event_lock);
@@ -8980,6 +9288,7 @@ void tcpm_unregister_port(struct tcpm_port *port)
 	kthread_destroy_worker(port->wq);
 	port->wq = NULL;
 
+	hrtimer_cancel(&port->mipd_timer);
 	hrtimer_cancel(&port->vdm_discovery_timer);
 	hrtimer_cancel(&port->enable_frs_timer);
 	hrtimer_cancel(&port->vdm_state_machine_timer);

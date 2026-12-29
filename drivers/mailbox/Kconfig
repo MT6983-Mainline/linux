@@ -304,6 +304,14 @@ config MTK_GPUEB_MBOX
 	  Say Y or m here if you want to support the MT8196 SoC in your kernel
 	  build.
 
+config MTK_TINYSYS_MBOX
+	bool "MediaTek Tinysys SCMI Mailbox"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	depends on OF
+	help
+	  Mailbox driver for MediaTek Tinysys (SSPM) SCMI communication,
+	  used by features such as MMInfra HRE backup/restore.
+
 config MTK_VCP_MBOX
 	tristate "MediaTek VCP Mailbox Support"
 	depends on ARCH_MEDIATEK || COMPILE_TEST

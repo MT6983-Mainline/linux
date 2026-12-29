@@ -4905,10 +4905,41 @@ void device_shutdown(void)
 		list_del_init(&dev->kobj.entry);
 		spin_unlock(&devices_kset->list_lock);
 
+		/* 检测并修复关机前损坏的 parent/dev mutex.wait_lock，避免 queued_spin_lock_slowpath 触发 Oops */
+		if (parent && unlikely(atomic_read(&parent->mutex.wait_lock.raw_lock.val) != 0)) {
+			pr_emerg("device_shutdown: corrupted parent mutex.wait_lock (val=0x%x) on %s (dev=%px bus=%s drv=%s) child=%s, resetting\n",
+				 atomic_read(&parent->mutex.wait_lock.raw_lock.val),
+				 dev_name(parent), parent,
+				 parent->bus ? parent->bus->name : "none",
+				 parent->driver ? parent->driver->name : "none",
+				 dev_name(dev));
+			mutex_init(&parent->mutex);
+		}
+		if (unlikely(atomic_read(&dev->mutex.wait_lock.raw_lock.val) != 0)) {
+			pr_emerg("device_shutdown: corrupted dev mutex.wait_lock (val=0x%x) on %s (dev=%px bus=%s drv=%s parent=%s), resetting\n",
+				 atomic_read(&dev->mutex.wait_lock.raw_lock.val),
+				 dev_name(dev), dev,
+				 dev->bus ? dev->bus->name : "none",
+				 dev->driver ? dev->driver->name : "none",
+				 parent ? dev_name(parent) : "none");
+			mutex_init(&dev->mutex);
+		}
+
 		/* hold lock to avoid race with probe/release */
 		if (parent)
 			device_lock(parent);
 		device_lock(dev);
+
+		/* 检测并修复关机前损坏的 dev->power.lock，避免 queued_spin_lock_slowpath 触发 Oops */
+		if (unlikely(atomic_read(&dev->power.lock.rlock.raw_lock.val) != 0)) {
+			pr_emerg("device_shutdown: corrupted power.lock (val=0x%x) on %s (bus=%s drv=%s parent=%s), resetting\n",
+				 atomic_read(&dev->power.lock.rlock.raw_lock.val),
+				 dev_name(dev),
+				 dev->bus ? dev->bus->name : "none",
+				 dev->driver ? dev->driver->name : "none",
+				 parent ? dev_name(parent) : "none");
+			spin_lock_init(&dev->power.lock);
+		}
 
 		/* Don't allow any more runtime suspends */
 		pm_runtime_get_noresume(dev);

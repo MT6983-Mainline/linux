@@ -65,6 +65,16 @@ config INGENIC_VPU_RPROC
 	  This can be either built-in or a loadable module.
 	  If unsure say N.
 
+config MTK_VCP_RPROC
+	tristate "MediaTek MT6895/MT6983 secure VCP support"
+	depends on ARM64 && ARCH_MEDIATEK
+	depends on MTK_IOMMU_MT6895 && PM
+	help
+	  Manage the MT6895/MT6983 video coprocessor through its secure firmware
+	  control interface and vendor codec mailboxes. The bootloader must
+	  have provisioned the protected firmware image. Firmware is started
+	  only on an explicit remoteproc or codec request.
+
 config MTK_SCP
 	tristate "Mediatek SCP support"
 	depends on ARCH_MEDIATEK || COMPILE_TEST

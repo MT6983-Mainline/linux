@@ -169,7 +169,10 @@ vusb33_err:
 static void ssusb_rscs_exit(struct ssusb_mtk *ssusb)
 {
 	clk_bulk_disable_unprepare(BULK_CLKS_CNT, ssusb->clks);
-	regulator_disable(ssusb->vusb33);
+	if (!ssusb->vusb33_disabled) {
+		regulator_disable(ssusb->vusb33);
+		ssusb->vusb33_disabled = true;
+	}
 	ssusb_phy_power_off(ssusb);
 	ssusb_phy_exit(ssusb);
 }
@@ -287,10 +290,12 @@ static int get_ssusb_rscs(struct platform_device *pdev, struct ssusb_mtk *ssusb)
 	of_property_read_u32(node, "mediatek,u2p-dis-msk",
 			     &ssusb->u2p_dis_msk);
 
-	otg_sx->vbus = devm_regulator_get(dev, "vbus");
+	otg_sx->vbus = devm_regulator_get_optional(dev, "vbus");
 	if (IS_ERR(otg_sx->vbus)) {
-		dev_err(dev, "failed to get vbus\n");
-		return PTR_ERR(otg_sx->vbus);
+		ret = PTR_ERR(otg_sx->vbus);
+		if (ret != -ENODEV)
+			return dev_err_probe(dev, ret, "failed to get vbus\n");
+		otg_sx->vbus = NULL;
 	}
 
 	if (ssusb->dr_mode == USB_DR_MODE_HOST)
@@ -544,6 +549,11 @@ static int mtu3_suspend_common(struct device *dev, pm_message_t msg)
 
 	ssusb_phy_power_off(ssusb);
 	clk_bulk_disable_unprepare(BULK_CLKS_CNT, ssusb->clks);
+	/* 仅在系统级休眠且非 host 时关闭 VUSB 3.0V LDO，避免 runtime suspend 期间断电干扰 PD/快充握手 */
+	if (!PMSG_IS_AUTO(msg) && !ssusb->is_host && !ssusb->vusb33_disabled) {
+		regulator_disable(ssusb->vusb33);
+		ssusb->vusb33_disabled = true;
+	}
 	if (device_may_wakeup(dev) && (ssusb->is_host || PMSG_IS_AUTO(msg)))
 		ssusb_wakeup_set(ssusb, true);
 	return 0;
@@ -557,14 +567,24 @@ err:
 static int mtu3_resume_common(struct device *dev, pm_message_t msg)
 {
 	struct ssusb_mtk *ssusb = dev_get_drvdata(dev);
+	bool reenabled_vusb33 = false;
 	int ret;
 
 	dev_dbg(dev, "%s\n", __func__);
 
 	ssusb_wakeup_set(ssusb, false);
+	if (ssusb->vusb33_disabled) {
+		ret = regulator_enable(ssusb->vusb33);
+		if (ret) {
+			dev_err(dev, "failed to re-enable vusb33 on resume: %d\n", ret);
+			goto clks_err;
+		}
+		ssusb->vusb33_disabled = false;
+		reenabled_vusb33 = true;
+	}
 	ret = clk_bulk_prepare_enable(BULK_CLKS_CNT, ssusb->clks);
 	if (ret)
-		goto clks_err;
+		goto vusb33_err;
 
 	ret = ssusb_phy_power_on(ssusb);
 	if (ret)
@@ -574,6 +594,11 @@ static int mtu3_resume_common(struct device *dev, pm_message_t msg)
 
 phy_err:
 	clk_bulk_disable_unprepare(BULK_CLKS_CNT, ssusb->clks);
+vusb33_err:
+	if (reenabled_vusb33) {
+		regulator_disable(ssusb->vusb33);
+		ssusb->vusb33_disabled = true;
+	}
 clks_err:
 	return ret;
 }
