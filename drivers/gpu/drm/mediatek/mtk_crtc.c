@@ -8,6 +8,7 @@
 #include <linux/mailbox_controller.h>
 #include <linux/of.h>
 #include <linux/pm_runtime.h>
+#include <linux/soc/mediatek/dvfsrc.h>
 #include <linux/soc/mediatek/mtk-cmdq.h>
 #include <linux/soc/mediatek/mtk-mmsys.h>
 #include <linux/soc/mediatek/mtk-mutex.h>
@@ -798,6 +799,16 @@ static void mtk_crtc_atomic_enable(struct drm_crtc *crtc,
 		return;
 	}
 
+	if (drm_crtc_index(crtc) == 0 && crtc->state) {
+		const struct drm_display_mode *mode = &crtc->state->adjusted_mode;
+		int vrefresh = drm_mode_vrefresh(mode);
+		u64 mbps = div_u64((u64)mode->hdisplay * mode->vdisplay *
+				    (vrefresh > 0 ? vrefresh : 120) * 8ULL,
+				    1000000ULL);
+		mbps = clamp_t(u64, mbps, 3000, 6000);
+		mtk_dvfsrc_set_disp_hrt_bw((u32)mbps);
+	}
+
 	drm_crtc_vblank_on(crtc);
 	mtk_crtc->enabled = true;
 }
@@ -841,6 +852,8 @@ static void mtk_crtc_atomic_disable(struct drm_crtc *crtc,
 	mtk_ddp_comp_power_off(comp);
 
 	mtk_crtc->enabled = false;
+	if (drm_crtc_index(crtc) == 0)
+		mtk_dvfsrc_set_disp_hrt_bw(0);
 }
 
 static void mtk_crtc_atomic_begin(struct drm_crtc *crtc,

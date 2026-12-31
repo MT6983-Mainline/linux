@@ -103,6 +103,7 @@ struct io_pgtable_cfg {
 	#define IO_PGTABLE_QUIRK_ARM_HD			BIT(7)
 	#define IO_PGTABLE_QUIRK_ARM_S2FWB		BIT(8)
 	#define IO_PGTABLE_QUIRK_NO_WARN		BIT(9)
+	#define IO_PGTABLE_QUIRK_ARM_MTK_PBHA		BIT(10)
 	unsigned long			quirks;
 	unsigned long			pgsize_bitmap;
 	unsigned int			ias;
@@ -329,5 +330,9 @@ extern struct io_pgtable_init_fns io_pgtable_arm_mali_lpae_init_fns;
 extern struct io_pgtable_init_fns io_pgtable_amd_iommu_v1_init_fns;
 extern struct io_pgtable_init_fns io_pgtable_amd_iommu_v2_init_fns;
 extern struct io_pgtable_init_fns io_pgtable_apple_dart_init_fns;
+
+/* MediaTek SLC 4-bit PBHA carried in iommu_prot bits [19:16] -> PTE[62:59] */
+#define ARM_LPAE_PROT_PBHA_SHIFT	16
+#define ARM_LPAE_PROT_PBHA_MASK		(0xfU << ARM_LPAE_PROT_PBHA_SHIFT)
 
 #endif /* __IO_PGTABLE_H */

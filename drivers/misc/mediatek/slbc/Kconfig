@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: GPL-2.0
+config MTK_SLBC_MT6983
+	bool "MediaTek MT6983 SLBC SRAM monitor and SCMI controller"
+	depends on MTK_TINYSYS_SCMI
+	help
+	  Controlled SLBC driver for MT6983 (matisse). Maps the 0x00113c00
+	  SLBC SRAM page read-only at boot and exposes sysfs commands for
+	  staged SSPM scmi_slbc initialization and GPU SLC cache requests.

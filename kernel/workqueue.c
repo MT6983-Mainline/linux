@@ -33,6 +33,9 @@
 #include <linux/signal.h>
 #include <linux/completion.h>
 #include <linux/workqueue.h>
+
+extern bool mt6983_wq_sample_en;
+extern void mt6983_wq_sample_record(void *fn);
 #include <linux/slab.h>
 #include <linux/cpu.h>
 #include <linux/notifier.h>
@@ -3313,6 +3316,8 @@ __acquires(&pool->lock)
 	hash_add(pool->busy_hash, &worker->hentry, (unsigned long)work);
 	worker->current_work = work;
 	worker->current_func = work->func;
+	if (unlikely(READ_ONCE(mt6983_wq_sample_en)))
+		mt6983_wq_sample_record(work->func);
 	worker->current_pwq = pwq;
 	if (worker->task)
 		worker->current_at = READ_ONCE(worker->task->se.sum_exec_runtime);

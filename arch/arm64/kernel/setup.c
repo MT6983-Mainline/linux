@@ -27,7 +27,10 @@
 #include <linux/proc_fs.h>
 #include <linux/memblock.h>
 #include <linux/of_fdt.h>
+#include <linux/libfdt.h>
 #include <linux/efi.h>
+#include <linux/io.h>
+#include <linux/matisse_earlylog.h>
 #include <linux/psci.h>
 #include <linux/sched/task.h>
 #include <linux/scs.h>
@@ -278,6 +281,208 @@ u64 cpu_logical_map(unsigned int cpu)
 	return __cpu_logical_map[cpu];
 }
 
+
+/* Raw ccci modem_info property stashed from the LK FDT for ccci_util_lib_fo */
+u8 yuechu_ccci_lk_prop[64];
+int yuechu_ccci_lk_prop_len;
+char yuechu_ccci_lk_prop_name[32];
+EXPORT_SYMBOL_GPL(yuechu_ccci_lk_prop);
+EXPORT_SYMBOL_GPL(yuechu_ccci_lk_prop_len);
+EXPORT_SYMBOL_GPL(yuechu_ccci_lk_prop_name);
+
+#ifdef CONFIG_XIAOMI_MATISSE_EMBED_DTB
+#define MATISSE_RAMOOPS_PREFIX	"ramoops."
+static char matisse_lk_ramoops[COMMAND_LINE_SIZE] __initdata;
+
+#define MATISSE_DEVINFO_MAX_WORDS	400
+u32 matisse_devinfo_blob[1 + MATISSE_DEVINFO_MAX_WORDS];
+u32 matisse_devinfo_words;
+
+static void __init matisse_capture_lk_devinfo(void *lk_fdt)
+{
+	const u32 *tag;
+	int chosen, len = 0;
+	u32 words;
+
+	if (!lk_fdt)
+		return;
+
+	chosen = fdt_path_offset(lk_fdt, "/chosen");
+	if (chosen < 0)
+		return;
+
+	tag = fdt_getprop(lk_fdt, chosen, "atag,devinfo", &len);
+	if (!tag || len < (int)sizeof(u32))
+		return;
+
+	words = tag[0];
+	if (!words || words > MATISSE_DEVINFO_MAX_WORDS ||
+	    len < (int)((1 + words) * sizeof(u32))) {
+		pr_warn("MATISSE-DTB: bad LK atag,devinfo size %u (len %d)\n",
+			words, len);
+		return;
+	}
+
+	memcpy(&matisse_devinfo_blob[1], &tag[1], words * sizeof(u32));
+	matisse_devinfo_blob[0] = words;
+	matisse_devinfo_words = words;
+	pr_info("MATISSE-DTB: captured LK /chosen/atag,devinfo (%u words)\n",
+		words);
+}
+
+static void __init matisse_capture_lk_ccci_info(void *lk_fdt)
+{
+	int off = -1;
+	int len = 0;
+	const void *prop;
+	const char *name = "ccci,modem_info_v2";
+
+	if (!lk_fdt || fdt_check_header(lk_fdt))
+		return;
+
+	off = fdt_path_offset(lk_fdt, "/soc/mddriver");
+	if (off < 0)
+		off = fdt_path_offset(lk_fdt, "/mddriver");
+	if (off < 0) {
+		pr_info("MATISSE-LKINFO: mddriver node not found in LK FDT\n");
+		return;
+	}
+
+	prop = fdt_getprop(lk_fdt, off, name, &len);
+	if (!prop) {
+		name = "ccci,modem_info";
+		prop = fdt_getprop(lk_fdt, off, name, &len);
+	}
+	if (prop && len > 0 && len <= (int)sizeof(yuechu_ccci_lk_prop)) {
+		memcpy(yuechu_ccci_lk_prop, prop, len);
+		yuechu_ccci_lk_prop_len = len;
+		strscpy(yuechu_ccci_lk_prop_name, name,
+			sizeof(yuechu_ccci_lk_prop_name));
+		pr_info("MATISSE-LKINFO: stashed %s (%d bytes)\n", name, len);
+	} else {
+		pr_info("MATISSE-LKINFO: %s missing or invalid (len=%d)\n",
+			name, len);
+	}
+}
+
+
+static void __init matisse_capture_lk_high_reserved_mem(void *lk_fdt)
+{
+	int rsv, node, ac = 2, sc = 2;
+	const __be32 *prop;
+
+	if (!lk_fdt || fdt_check_header(lk_fdt))
+		return;
+
+	rsv = fdt_path_offset(lk_fdt, "/reserved-memory");
+	if (rsv < 0)
+		return;
+
+	prop = fdt_getprop(lk_fdt, rsv, "#address-cells", NULL);
+	if (prop)
+		ac = fdt32_to_cpu(*prop);
+	prop = fdt_getprop(lk_fdt, rsv, "#size-cells", NULL);
+	if (prop)
+		sc = fdt32_to_cpu(*prop);
+	if (ac <= 0 || ac > 2 || sc <= 0 || sc > 2)
+		return;
+
+	fdt_for_each_subnode(node, lk_fdt, rsv) {
+		const __be32 *reg;
+		int len = 0, stride = (ac + sc) * (int)sizeof(__be32);
+		int off;
+		bool nomap;
+		const char *name;
+
+		nomap = (fdt_getprop(lk_fdt, node, "no-map", NULL) != NULL);
+		if (!nomap)
+			continue;
+
+		reg = fdt_getprop(lk_fdt, node, "reg", &len);
+		if (!reg || len < stride)
+			continue;
+
+		name = fdt_get_name(lk_fdt, node, NULL);
+		for (off = 0; off + stride <= len; off += stride) {
+			const __be32 *p = reg + off / sizeof(__be32);
+			u64 base = (ac == 2) ? fdt64_to_cpu(*(const __be64 *)p)
+					      : fdt32_to_cpu(p[0]);
+			u64 size = (sc == 2) ? fdt64_to_cpu(*(const __be64 *)(p + ac))
+					      : fdt32_to_cpu(p[ac]);
+
+			if (base >= 0x100000000ULL && size > 0) {
+				memblock_reserve(base, size);
+				memblock_mark_nomap(base, size);
+				pr_info("MATISSE-LK-RSV: nomap %s [%#llx..%#llx]\n",
+					name ? name : "unknown",
+					(unsigned long long)base,
+					(unsigned long long)(base + size - 1));
+			}
+		}
+	}
+}
+
+static void __init matisse_capture_lk_ramoops(const char *cmdline)
+{
+	size_t plen = strlen(MATISSE_RAMOOPS_PREFIX);
+	const char *p = cmdline;
+	size_t len = 0;
+
+	while (*p) {
+		const char *start;
+		size_t n;
+
+		while (*p == ' ' || *p == '\t')
+			p++;
+		if (!*p)
+			break;
+		start = p;
+		while (*p && *p != ' ' && *p != '\t')
+			p++;
+		n = p - start;
+		if (n <= plen || strncmp(start, MATISSE_RAMOOPS_PREFIX, plen))
+			continue;
+		if (len + n + 2 > sizeof(matisse_lk_ramoops))
+			break;
+		if (len)
+			matisse_lk_ramoops[len++] = ' ';
+		memcpy(matisse_lk_ramoops + len, start, n);
+		len += n;
+		matisse_lk_ramoops[len] = '\0';
+	}
+
+	if (!strstr(matisse_lk_ramoops, "ramoops.mem_address=")) {
+		strscpy(matisse_lk_ramoops,
+			"ramoops.mem_address=0x48090000 ramoops.mem_size=0xe0000 ramoops.console_size=0x40000 ramoops.pmsg_size=0x10000",
+			sizeof(matisse_lk_ramoops));
+	}
+	pr_info("MATISSE-RAMOOPS: %s\n", matisse_lk_ramoops);
+}
+
+#define MATISSE_MINIRDUMP_BASE	0x48170000UL
+#define MATISSE_MRDUMP_MARKER	0x464c4581U	/* 0x81 'E' 'L' 'F' */
+
+static int __init matisse_clear_minirdump_marker(void)
+{
+	void __iomem *va = ioremap(MATISSE_MINIRDUMP_BASE, 0x1000);
+	u32 magic;
+
+	if (!va)
+		return 0;
+
+	magic = readl(va);
+	if (magic == MATISSE_MRDUMP_MARKER) {
+		writel(0, va);
+		pr_info("MATISSE-MRDUMP: cleared stale mini-rdump marker\n");
+	} else {
+		pr_info("MATISSE-MRDUMP: mini-rdump marker=%#x\n", magic);
+	}
+	iounmap(va);
+	return 0;
+}
+late_initcall(matisse_clear_minirdump_marker);
+#endif
+
 void __init __no_sanitize_address setup_arch(char **cmdline_p)
 {
 	setup_initial_init_mm(_text, _etext, _edata, _end);
@@ -289,7 +494,43 @@ void __init __no_sanitize_address setup_arch(char **cmdline_p)
 	early_fixmap_init();
 	early_ioremap_init();
 
+	matisse_earlylog_init();
+
 	setup_machine_fdt(__fdt_pointer);
+
+#ifdef CONFIG_XIAOMI_MATISSE_EMBED_DTB
+	{
+		extern char _binary_matisse_board_dtb_start[];
+		extern char _binary_matisse_board_dtb_end[];
+
+		pr_info("MATISSE-LK-CMDLINE: %s\n", boot_command_line);
+		matisse_capture_lk_ramoops(boot_command_line);
+		matisse_capture_lk_devinfo(initial_boot_params);
+		matisse_capture_lk_ccci_info(initial_boot_params);
+		matisse_capture_lk_high_reserved_mem(initial_boot_params);
+
+		pr_info("MATISSE-DTB: overriding LK FDT with embedded matisse-board.dtb (%d bytes)\n",
+			(int)(_binary_matisse_board_dtb_end - _binary_matisse_board_dtb_start));
+		if (!early_init_dt_verify(_binary_matisse_board_dtb_start,
+					  __pa_symbol(_binary_matisse_board_dtb_start)))
+			pr_err("MATISSE-DTB: embedded DTB verify failed!\n");
+		early_init_dt_scan_chosen(boot_command_line);
+
+		if (matisse_lk_ramoops[0]) {
+			size_t used = strlen(boot_command_line);
+			size_t left = used < COMMAND_LINE_SIZE ? COMMAND_LINE_SIZE - used : 0;
+
+			if (left)
+				snprintf(boot_command_line + used, left,
+					 " %s ramoops.record_size=0x20000 ramoops.ecc=16",
+					 matisse_lk_ramoops);
+		}
+		if (!strstr(boot_command_line, "panic="))
+			strncat(boot_command_line, " panic=15",
+				COMMAND_LINE_SIZE - strlen(boot_command_line) - 1);
+		pr_info("MATISSE-CMDLINE: %s\n", boot_command_line);
+	}
+#endif
 
 	/*
 	 * Initialise the static keys early as they may be enabled by the

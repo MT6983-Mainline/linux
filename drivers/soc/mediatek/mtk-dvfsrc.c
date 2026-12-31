@@ -13,6 +13,7 @@
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/spinlock.h>
 #include <linux/soc/mediatek/dvfsrc.h>
 #include <linux/soc/mediatek/mtk_sip_svc.h>
 
@@ -91,6 +92,7 @@ struct dvfsrc_soc_data {
 	const int *regs;
 	const u8 *bw_units;
 	const bool has_emi_ddr;
+	const bool mt6983_floor_only;
 	const struct dvfsrc_opp_desc *opps_desc;
 	u32 (*calc_dram_bw)(struct mtk_dvfsrc *dvfsrc, enum mtk_dvfsrc_bw_type type, u64 bw);
 	u32 (*get_target_level)(struct mtk_dvfsrc *dvfsrc);
@@ -167,6 +169,17 @@ static const int dvfsrc_mt8195_regs[] = {
 	[DVFSRC_SW_HRT_BW] = 0x290,
 	[DVFSRC_LEVEL] = 0xd44,
 	[DVFSRC_TARGET_LEVEL] = 0xd48,
+};
+
+static const int dvfsrc_mt6983_regs[] = {
+	[DVFSRC_BASIC_CONTROL] = 0x0,
+	[DVFSRC_SW_REQ] = 0x18,
+	[DVFSRC_VCORE] = 0x80,
+	[DVFSRC_SW_BW] = 0x1e8,
+	[DVFSRC_SW_PEAK_BW] = 0x1f4,
+	[DVFSRC_SW_HRT_BW] = 0x20c,
+	[DVFSRC_LEVEL] = 0x5f0,
+	[DVFSRC_TARGET_LEVEL] = 0x5f0,
 };
 
 static const int dvfsrc_mt8196_regs[] = {
@@ -647,6 +660,294 @@ int mtk_dvfsrc_query_info(const struct device *dev, u32 cmd, int *data)
 }
 EXPORT_SYMBOL(mtk_dvfsrc_query_info);
 
+static struct mtk_dvfsrc *g_mt6983_dvfsrc;
+static DEFINE_SPINLOCK(g_mt6983_floor_lock);
+static u32 g_mt6983_floor_votes[MTK_DVFSRC_FLOOR_USERS];
+static u32 g_mt6983_eff_opp;
+/* 开机默认保底 4500 MB/s，覆盖 1440x3200@120Hz 双层 RGBA 扫描输出 */
+static u32 g_mt6983_disp_hrt_mbps = 4500;
+static bool g_mt6983_dvfsrc_unlocked;
+static unsigned long g_mt6983_init_a0;
+static unsigned long g_mt6983_init_a1;
+static unsigned long g_mt6983_start_a0;
+static bool mt6983_dvfsrc_auto_unlock = true;
+module_param(mt6983_dvfsrc_auto_unlock, bool, 0444);
+MODULE_PARM_DESC(mt6983_dvfsrc_auto_unlock, "Automatically unlock MT6983 DVFSRC in late_initcall_sync");
+
+static void mt6983_apply_hrt_bw_locked(struct mtk_dvfsrc *dvfsrc)
+{
+	u32 reg = min_t(u32, (g_mt6983_disp_hrt_mbps + 29) / 30, 0x3FF);
+
+	dvfsrc_writel(dvfsrc, DVFSRC_SW_HRT_BW, reg);
+}
+
+/*
+ * 原厂 mt6983.dts opp8..opp0 对应的峰值带宽（单位：100 MB/s，写入 SW_BW/SW_PEAK_BW）。
+ * index 0 表示释放投票（不抬升最低档），index 8 表示满血 LPDDR5 档位。
+ */
+static const u32 mt6983_opp_bw_100mb[] = {
+	0, 48, 119, 136, 170, 198, 273, 352, 408,
+};
+
+static u32 mt6983_apply_dram_floor_locked(struct mtk_dvfsrc *dvfsrc)
+{
+	u32 eff = 0;
+	u32 val;
+	int i;
+
+	for (i = 0; i < MTK_DVFSRC_FLOOR_USERS; i++)
+		if (g_mt6983_floor_votes[i] > eff)
+			eff = g_mt6983_floor_votes[i];
+
+	eff = min_t(u32, eff, ARRAY_SIZE(mt6983_opp_bw_100mb) - 1);
+
+	/* 仅更新 DVFSRC_SW_REQ[15:12] DRAM 档位，绝不修改 VCORE 或 BASIC_CONTROL */
+	val = dvfsrc_readl(dvfsrc, DVFSRC_SW_REQ);
+	val &= ~DVFSRC_V4_SW_REQ_DRAM_LEVEL;
+	val |= FIELD_PREP(DVFSRC_V4_SW_REQ_DRAM_LEVEL, eff);
+	dvfsrc_writel(dvfsrc, DVFSRC_SW_REQ, val);
+
+	dvfsrc_writel(dvfsrc, DVFSRC_SW_BW, mt6983_opp_bw_100mb[eff]);
+	dvfsrc_writel(dvfsrc, DVFSRC_SW_PEAK_BW, mt6983_opp_bw_100mb[eff]);
+
+	g_mt6983_eff_opp = eff;
+	return eff;
+}
+
+void mtk_dvfsrc_set_dram_floor(enum mtk_dvfsrc_floor_user user, u32 dram_opp)
+{
+	unsigned long flags;
+	struct mtk_dvfsrc *dvfsrc;
+
+	if (user >= MTK_DVFSRC_FLOOR_USERS)
+		return;
+
+	dram_opp = min_t(u32, dram_opp, ARRAY_SIZE(mt6983_opp_bw_100mb) - 1);
+
+	spin_lock_irqsave(&g_mt6983_floor_lock, flags);
+	g_mt6983_floor_votes[user] = dram_opp;
+	dvfsrc = g_mt6983_dvfsrc;
+	if (dvfsrc)
+		mt6983_apply_dram_floor_locked(dvfsrc);
+	spin_unlock_irqrestore(&g_mt6983_floor_lock, flags);
+}
+EXPORT_SYMBOL_GPL(mtk_dvfsrc_set_dram_floor);
+
+void mtk_dvfsrc_set_disp_hrt_bw(u32 mbps)
+{
+	unsigned long flags;
+	struct mtk_dvfsrc *dvfsrc;
+
+	mbps = min_t(u32, mbps, 15000);
+	spin_lock_irqsave(&g_mt6983_floor_lock, flags);
+	g_mt6983_disp_hrt_mbps = mbps;
+	dvfsrc = g_mt6983_dvfsrc;
+	if (dvfsrc)
+		mt6983_apply_hrt_bw_locked(dvfsrc);
+	spin_unlock_irqrestore(&g_mt6983_floor_lock, flags);
+}
+EXPORT_SYMBOL_GPL(mtk_dvfsrc_set_disp_hrt_bw);
+
+/* Provided for legacy MTK CCCI QoS linkage when CONFIG_MTK_DVFSRC=y */
+u32 dvfsrc_get_required_opp_peak_bw(struct device_node *np, int index)
+{
+	if (index <= 0)
+		return 40800000;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(dvfsrc_get_required_opp_peak_bw);
+
+static ssize_t cur_dram_level_show(struct device *dev,
+				   struct device_attribute *attr, char *buf)
+{
+	struct mtk_dvfsrc *dvfsrc = dev_get_drvdata(dev);
+	unsigned long flags;
+	u32 basic, sw_req, sw_bw, sw_peak, sw_hrt, hw_lvl;
+	u32 gpu_v, venc_v, eff, disp_mbps;
+	bool unlocked;
+
+	spin_lock_irqsave(&g_mt6983_floor_lock, flags);
+	basic = dvfsrc_readl(dvfsrc, DVFSRC_BASIC_CONTROL);
+	sw_req = dvfsrc_readl(dvfsrc, DVFSRC_SW_REQ);
+	sw_bw = dvfsrc_readl(dvfsrc, DVFSRC_SW_BW);
+	sw_peak = dvfsrc_readl(dvfsrc, DVFSRC_SW_PEAK_BW);
+	sw_hrt = dvfsrc_readl(dvfsrc, DVFSRC_SW_HRT_BW);
+	hw_lvl = dvfsrc_readl(dvfsrc, DVFSRC_LEVEL);
+	gpu_v = g_mt6983_floor_votes[MTK_DVFSRC_FLOOR_GPU];
+	venc_v = g_mt6983_floor_votes[MTK_DVFSRC_FLOOR_VENC];
+	eff = g_mt6983_eff_opp;
+	disp_mbps = g_mt6983_disp_hrt_mbps;
+	unlocked = g_mt6983_dvfsrc_unlocked;
+	spin_unlock_irqrestore(&g_mt6983_floor_lock, flags);
+
+	return sysfs_emit(buf,
+			  "hw_level=0x%08x hw_opp=%u basic_ctrl=0x%08x sw_req=0x%08x sw_bw=%u sw_peak_bw=%u sw_hrt_bw=%u disp_hrt_mbps=%u gpu_vote=%u venc_vote=%u eff_opp=%u unlocked=%u\n",
+			  hw_lvl, hw_lvl & 0x3f, basic, sw_req, sw_bw, sw_peak,
+			  sw_hrt, disp_mbps, gpu_v, venc_v, eff, unlocked ? 1 : 0);
+}
+static DEVICE_ATTR_RO(cur_dram_level);
+
+static ssize_t dvfsrc_enable_show(struct device *dev,
+				  struct device_attribute *attr, char *buf)
+{
+	unsigned long flags;
+	u32 disp_mbps;
+	unsigned long init_a0, init_a1, start_a0;
+	bool unlocked;
+
+	spin_lock_irqsave(&g_mt6983_floor_lock, flags);
+	unlocked = g_mt6983_dvfsrc_unlocked;
+	init_a0 = g_mt6983_init_a0;
+	init_a1 = g_mt6983_init_a1;
+	start_a0 = g_mt6983_start_a0;
+	disp_mbps = g_mt6983_disp_hrt_mbps;
+	spin_unlock_irqrestore(&g_mt6983_floor_lock, flags);
+
+	return sysfs_emit(buf,
+			  "unlocked=%u init_a0=0x%lx dram_type=%lu start_a0=0x%lx disp_hrt_mbps=%u\n",
+			  unlocked ? 1 : 0, init_a0, init_a1, start_a0, disp_mbps);
+}
+
+static int mt6983_dvfsrc_unlock(struct mtk_dvfsrc *dvfsrc)
+{
+	struct device *dev = dvfsrc->dev;
+	struct arm_smccc_res ares = {};
+	unsigned long flags;
+	u32 basic, hw_lvl, sw_hrt;
+
+	spin_lock_irqsave(&g_mt6983_floor_lock, flags);
+	if (g_mt6983_dvfsrc_unlocked) {
+		spin_unlock_irqrestore(&g_mt6983_floor_lock, flags);
+		return 0;
+	}
+	/* 解锁前先确保显示 HRT 与当前 DRAM floor 票已落入寄存器 */
+	mt6983_apply_hrt_bw_locked(dvfsrc);
+	mt6983_apply_dram_floor_locked(dvfsrc);
+	sw_hrt = dvfsrc_readl(dvfsrc, DVFSRC_SW_HRT_BW);
+	spin_unlock_irqrestore(&g_mt6983_floor_lock, flags);
+
+	arm_smccc_smc(MTK_SIP_DVFSRC_VCOREFS_CONTROL, MTK_SIP_DVFSRC_INIT,
+		      0, 0, 0, 0, 0, 0, &ares);
+
+	spin_lock_irqsave(&g_mt6983_floor_lock, flags);
+	g_mt6983_init_a0 = ares.a0;
+	g_mt6983_init_a1 = ares.a1;
+	spin_unlock_irqrestore(&g_mt6983_floor_lock, flags);
+
+	if (ares.a0) {
+		dev_err(dev,
+			"MATISSE-DVFSRC: INIT SMC failed a0=0x%lx a1=0x%lx a2=0x%lx\n",
+			ares.a0, ares.a1, ares.a2);
+		return -EIO;
+	}
+
+	memset(&ares, 0, sizeof(ares));
+	arm_smccc_smc(MTK_SIP_DVFSRC_VCOREFS_CONTROL, MTK_SIP_DVFSRC_START,
+		      0, 0, 0, 0, 0, 0, &ares);
+
+	spin_lock_irqsave(&g_mt6983_floor_lock, flags);
+	g_mt6983_start_a0 = ares.a0;
+	g_mt6983_dvfsrc_unlocked = true;
+	basic = dvfsrc_readl(dvfsrc, DVFSRC_BASIC_CONTROL);
+	hw_lvl = dvfsrc_readl(dvfsrc, DVFSRC_LEVEL);
+	spin_unlock_irqrestore(&g_mt6983_floor_lock, flags);
+
+	dev_info(dev,
+		 "MATISSE-DVFSRC: unlocked init_a0=0x%lx dram_type=%lu start_a0=0x%lx sw_hrt=%u basic=0x%08x hw_level=0x%08x\n",
+		 g_mt6983_init_a0, g_mt6983_init_a1, g_mt6983_start_a0,
+		 sw_hrt, basic, hw_lvl);
+	return 0;
+}
+
+static ssize_t dvfsrc_enable_store(struct device *dev,
+				   struct device_attribute *attr,
+				   const char *buf, size_t count)
+{
+	struct mtk_dvfsrc *dvfsrc = dev_get_drvdata(dev);
+	unsigned int val;
+	int ret;
+
+	ret = kstrtouint(buf, 0, &val);
+	if (ret)
+		return ret;
+
+	if (val != 1)
+		return -EINVAL;
+
+	ret = mt6983_dvfsrc_unlock(dvfsrc);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_RW(dvfsrc_enable);
+
+static ssize_t disp_hrt_mbps_show(struct device *dev,
+				  struct device_attribute *attr, char *buf)
+{
+	unsigned long flags;
+	u32 mbps;
+
+	spin_lock_irqsave(&g_mt6983_floor_lock, flags);
+	mbps = g_mt6983_disp_hrt_mbps;
+	spin_unlock_irqrestore(&g_mt6983_floor_lock, flags);
+
+	return sysfs_emit(buf, "%u\n", mbps);
+}
+
+static ssize_t disp_hrt_mbps_store(struct device *dev,
+				   struct device_attribute *attr,
+				   const char *buf, size_t count)
+{
+	u32 mbps;
+	int ret;
+
+	ret = kstrtou32(buf, 0, &mbps);
+	if (ret)
+		return ret;
+
+	mtk_dvfsrc_set_disp_hrt_bw(mbps);
+	return count;
+}
+static DEVICE_ATTR_RW(disp_hrt_mbps);
+
+static struct attribute *mt6983_dvfsrc_attrs[] = {
+	&dev_attr_cur_dram_level.attr,
+	&dev_attr_dvfsrc_enable.attr,
+	&dev_attr_disp_hrt_mbps.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(mt6983_dvfsrc);
+
+static int mt6983_dvfsrc_probe(struct platform_device *pdev, struct mtk_dvfsrc *dvfsrc)
+{
+	unsigned long flags;
+	u32 basic, sw_req, hw_lvl;
+	int ret;
+
+	dvfsrc->regs = devm_platform_get_and_ioremap_resource(pdev, 0, NULL);
+	if (IS_ERR(dvfsrc->regs))
+		return PTR_ERR(dvfsrc->regs);
+
+	platform_set_drvdata(pdev, dvfsrc);
+
+	basic = dvfsrc_readl(dvfsrc, DVFSRC_BASIC_CONTROL);
+	sw_req = dvfsrc_readl(dvfsrc, DVFSRC_SW_REQ);
+	hw_lvl = dvfsrc_readl(dvfsrc, DVFSRC_LEVEL);
+
+	ret = devm_device_add_group(&pdev->dev, mt6983_dvfsrc_groups[0]);
+	if (ret)
+		dev_warn(&pdev->dev, "failed to add mt6983 dvfsrc sysfs: %d\n", ret);
+
+	spin_lock_irqsave(&g_mt6983_floor_lock, flags);
+	g_mt6983_dvfsrc = dvfsrc;
+	mt6983_apply_hrt_bw_locked(dvfsrc);
+	mt6983_apply_dram_floor_locked(dvfsrc);
+	spin_unlock_irqrestore(&g_mt6983_floor_lock, flags);
+
+	dev_info(&pdev->dev,
+		 "MATISSE-DVFSRC: ready (basic=0x%08x sw_req=0x%08x hw_level=0x%08x hrt_mbps=%u unlocked=0)\n",
+		 basic, sw_req, hw_lvl, g_mt6983_disp_hrt_mbps);
+	return 0;
+}
+
 static int mtk_dvfsrc_probe(struct platform_device *pdev)
 {
 	struct arm_smccc_res ares;
@@ -659,6 +960,9 @@ static int mtk_dvfsrc_probe(struct platform_device *pdev)
 
 	dvfsrc->dvd = of_device_get_match_data(&pdev->dev);
 	dvfsrc->dev = &pdev->dev;
+
+	if (dvfsrc->dvd->mt6983_floor_only)
+		return mt6983_dvfsrc_probe(pdev, dvfsrc);
 
 	dvfsrc->regs = devm_platform_get_and_ioremap_resource(pdev, 0, NULL);
 	if (IS_ERR(dvfsrc->regs))
@@ -855,7 +1159,32 @@ static const struct dvfsrc_soc_data mt8196_data = {
 	.bw_min_constraints = dvfsrc_bw_min_constr_none,
 };
 
+static const struct dvfsrc_soc_data mt6983_data = {
+	.regs = dvfsrc_mt6983_regs,
+	.mt6983_floor_only = true,
+};
+
+static void mtk_dvfsrc_shutdown(struct platform_device *pdev)
+{
+	struct mtk_dvfsrc *dvfsrc = platform_get_drvdata(pdev);
+	unsigned long flags;
+
+	if (!dvfsrc || !dvfsrc->dvd || !dvfsrc->dvd->mt6983_floor_only)
+		return;
+
+	spin_lock_irqsave(&g_mt6983_floor_lock, flags);
+	memset(g_mt6983_floor_votes, 0, sizeof(g_mt6983_floor_votes));
+	g_mt6983_eff_opp = 0;
+	g_mt6983_disp_hrt_mbps = 0;
+	dvfsrc_writel(dvfsrc, DVFSRC_SW_REQ, 0);
+	dvfsrc_writel(dvfsrc, DVFSRC_SW_BW, 0);
+	dvfsrc_writel(dvfsrc, DVFSRC_SW_PEAK_BW, 0);
+	dvfsrc_writel(dvfsrc, DVFSRC_SW_HRT_BW, 0);
+	spin_unlock_irqrestore(&g_mt6983_floor_lock, flags);
+}
+
 static const struct of_device_id mtk_dvfsrc_of_match[] = {
+	{ .compatible = "mediatek,mt6983-dvfsrc", .data = &mt6983_data },
 	{ .compatible = "mediatek,mt6893-dvfsrc", .data = &mt6893_data },
 	{ .compatible = "mediatek,mt8183-dvfsrc", .data = &mt8183_data },
 	{ .compatible = "mediatek,mt8195-dvfsrc", .data = &mt8195_data },
@@ -866,12 +1195,21 @@ MODULE_DEVICE_TABLE(of, mtk_dvfsrc_of_match);
 
 static struct platform_driver mtk_dvfsrc_driver = {
 	.probe	= mtk_dvfsrc_probe,
+	.shutdown = mtk_dvfsrc_shutdown,
 	.driver = {
 		.name = "mtk-dvfsrc",
 		.of_match_table = mtk_dvfsrc_of_match,
 	},
 };
 module_platform_driver(mtk_dvfsrc_driver);
+
+static int __init mt6983_dvfsrc_late_start(void)
+{
+	if (g_mt6983_dvfsrc && mt6983_dvfsrc_auto_unlock && !g_mt6983_dvfsrc_unlocked)
+		mt6983_dvfsrc_unlock(g_mt6983_dvfsrc);
+	return 0;
+}
+late_initcall_sync(mt6983_dvfsrc_late_start);
 
 MODULE_AUTHOR("AngeloGioacchino Del Regno <angelogioacchino.delregno@collabora.com>");
 MODULE_AUTHOR("Dawei Chien <dawei.chien@mediatek.com>");

@@ -303,6 +303,18 @@ config IR_MTK
 	   To compile this driver as a module, choose M here: the
 	   module will be called mtk-cir.
 
+config IR_MTK_PWM_TX
+	tristate "MediaTek MT6983 PWM_V2 IR transmitter"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	depends on LIRC
+	depends on MFD_SYSCON
+	help
+	  Say Y if you want to use the MediaTek PWM_V2 hardware memory-mode
+	  IR transmitter (IR blaster) on MT6983 devices such as Redmi K50 Pro.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called mtk-irtx-pwm.
+
 config IR_NUVOTON
 	tristate "Nuvoton w836x7hg Consumer Infrared Transceiver"
 	depends on PNP || COMPILE_TEST

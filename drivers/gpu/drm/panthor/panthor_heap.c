@@ -456,11 +456,14 @@ int panthor_heap_grow(struct panthor_heap_pool *pool,
 	 * find some memory (wait for render passes to finish, or call the exception
 	 * handler provided by the userspace driver, if any).
 	 */
-	if (renderpasses_in_flight > heap->target_in_flight ||
-	    heap->chunk_count >= heap->max_chunks) {
+	if (renderpasses_in_flight > heap->target_in_flight) {
 		ret = -ENOMEM;
 		goto out_unlock;
 	}
+
+	if (heap->chunk_count >= heap->max_chunks)
+		pr_debug("MATISSE-HEAP: growing past max_chunks=%u (count=%u)\n",
+			heap->max_chunks, heap->chunk_count);
 
 	/* FIXME: panthor_alloc_heap_chunk() triggers a kernel BO creation,
 	 * which goes through the blocking allocation path. Ultimately, we

@@ -90,7 +90,7 @@
  * lot more complicated to retrofit.
  */
 
-#define JOB_TIMEOUT_MS				5000
+#define JOB_TIMEOUT_MS				60000
 
 #define MAX_CSG_PRIO				0xf
 
@@ -1613,6 +1613,8 @@ static int group_process_tiler_oom(struct panthor_group *group, u32 cs_id)
 		ret = panthor_heap_grow(heaps, heap_address,
 					renderpasses_in_flight,
 					pending_frag_count, &new_chunk_va);
+		drm_dbg(&ptdev->base, "MATISSE-OOM: grown cs%u ret=%d va=0x%llx",
+			 cs_id, ret, new_chunk_va);
 	}
 
 	/* If the heap context doesn't have memory for us, we want to let the
@@ -1716,7 +1718,7 @@ static bool cs_slot_process_irq_locked(struct panthor_device *ptdev,
 	if (events & CS_FAULT)
 		cs_slot_process_fault_event_locked(ptdev, csg_id, cs_id);
 
-	if (events & CS_TILER_OOM)
+	if ((events & CS_TILER_OOM) || (req & CS_TILER_OOM))
 		cs_slot_process_tiler_oom_event_locked(ptdev, csg_id, cs_id);
 
 	/* We don't acknowledge the TILER_OOM event since its handling is
@@ -3794,12 +3796,18 @@ int panthor_group_destroy(struct panthor_file *pfile, u32 group_handle)
 	struct panthor_group_pool *gpool = pfile->groups;
 	struct panthor_device *ptdev = pfile->ptdev;
 	struct panthor_scheduler *sched = ptdev->scheduler;
-	struct panthor_group *group;
+	struct panthor_group *group = NULL;
 
-	if (!xa_get_mark(&gpool->xa, group_handle, GROUP_REGISTERED))
-		return -EINVAL;
+	/*
+	 * Check the mark and erase the entry atomically, so a concurrent
+	 * destroy + create can't make us erase a group that's still being
+	 * initialized and happens to reuse the same handle.
+	 */
+	xa_lock(&gpool->xa);
+	if (xa_get_mark(&gpool->xa, group_handle, GROUP_REGISTERED))
+		group = __xa_erase(&gpool->xa, group_handle);
+	xa_unlock(&gpool->xa);
 
-	group = xa_erase(&gpool->xa, group_handle);
 	if (!group)
 		return -EINVAL;
 

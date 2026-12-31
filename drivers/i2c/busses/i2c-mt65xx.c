@@ -26,6 +26,16 @@
 #include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/units.h>
+#include <linux/workqueue.h>
+
+#if IS_ENABLED(CONFIG_MTK_TINYSYS_SCP_SUPPORT)
+extern unsigned int is_scp_ready(unsigned int scp_id);
+#else
+static inline unsigned int is_scp_ready(unsigned int scp_id)
+{
+	return 1;
+}
+#endif
 
 #define I2C_RS_TRANSFER			(1 << 4)
 #define I2C_ARB_LOST			(1 << 3)
@@ -41,6 +51,11 @@
 #define I2C_SOFT_RST			0x0001
 #define I2C_HANDSHAKE_RST		0x0020
 #define I2C_FIFO_ADDR_CLR		0x0001
+#define I2C_FIFO_ADDR_CLR_MCH		0x0004
+#define I2C_OFFSET_SCP			0x200
+#define I2C_CCU_INTR_EN			0x2
+#define I2C_FIFO_DATA_LEN_MASK		0x001f
+#define I2C_MAX_POLLING_CNT		10
 #define I2C_DELAY_LEN			0x0002
 #define I2C_ST_START_CON		0x8001
 #define I2C_FS_START_CON		0x1800
@@ -135,6 +150,7 @@ enum mtk_trans_op {
 enum I2C_REGS_OFFSET {
 	OFFSET_DATA_PORT,
 	OFFSET_SLAVE_ADDR,
+	OFFSET_SLAVE_ADDR1,
 	OFFSET_INTR_MASK,
 	OFFSET_INTR_STAT,
 	OFFSET_CONTROL,
@@ -165,6 +181,7 @@ enum I2C_REGS_OFFSET {
 	OFFSET_STA_STO_AC_TIMING,
 	OFFSET_HS_STA_STO_AC_TIMING,
 	OFFSET_SDA_TIMING,
+	OFFSET_MCU_INTR,
 };
 
 static const u16 mt_i2c_regs_v1[] = {
@@ -203,6 +220,7 @@ static const u16 mt_i2c_regs_v1[] = {
 static const u16 mt_i2c_regs_v2[] = {
 	[OFFSET_DATA_PORT] = 0x0,
 	[OFFSET_SLAVE_ADDR] = 0x4,
+	[OFFSET_SLAVE_ADDR1] = 0x94,
 	[OFFSET_INTR_MASK] = 0x8,
 	[OFFSET_INTR_STAT] = 0xc,
 	[OFFSET_CONTROL] = 0x10,
@@ -217,6 +235,7 @@ static const u16 mt_i2c_regs_v2[] = {
 	[OFFSET_IO_CONFIG] = 0x34,
 	[OFFSET_FIFO_ADDR_CLR] = 0x38,
 	[OFFSET_SDA_TIMING] = 0x3c,
+	[OFFSET_MCU_INTR] = 0x40,
 	[OFFSET_TRANSFER_LEN_AUX] = 0x44,
 	[OFFSET_CLOCK_DIV] = 0x48,
 	[OFFSET_SOFTRESET] = 0x50,
@@ -269,7 +288,9 @@ struct mtk_i2c_compatible {
 	unsigned char dma_sync: 1;
 	unsigned char ltiming_adjust: 1;
 	unsigned char apdma_sync: 1;
+	unsigned char slave_addr_ver: 1;
 	unsigned char max_dma_support;
+	unsigned char fifo_size;
 };
 
 struct mtk_i2c_ac_timing {
@@ -301,6 +322,9 @@ struct mtk_i2c {
 	u16 irq_stat;			/* interrupt status */
 	unsigned int clk_src_div;
 	unsigned int speed_hz;		/* The speed in transfer */
+	unsigned int clk_src_in_hz;
+	unsigned int ch_offset_i2c;
+	unsigned int ch_offset_dma;
 	enum mtk_trans_op op;
 	u16 timing_reg;
 	u16 high_speed_reg;
@@ -309,6 +333,10 @@ struct mtk_i2c {
 	bool ignore_restart_irq;
 	struct mtk_i2c_ac_timing ac_timing;
 	const struct mtk_i2c_compatible *dev_comp;
+	int irq;
+	struct delayed_work scp_init_work;
+	int scp_wait_retries;
+	bool adap_added;
 };
 
 /**
@@ -523,6 +551,21 @@ static const struct mtk_i2c_compatible mt8192_compat = {
 	.max_dma_support = 36,
 };
 
+static const struct mtk_i2c_compatible mt6983_compat = {
+	.regs = mt_i2c_regs_v2,
+	.pmic_i2c = 0,
+	.dcm = 0,
+	.auto_restart = 1,
+	.aux_len_reg = 1,
+	.timing_adjust = 1,
+	.dma_sync = 1,
+	.ltiming_adjust = 1,
+	.apdma_sync = 1,
+	.max_dma_support = 36,
+	.slave_addr_ver = 1,
+	.fifo_size = 16,
+};
+
 static const struct of_device_id mtk_i2c_of_match[] = {
 	{ .compatible = "mediatek,mt2712-i2c", .data = &mt2712_compat },
 	{ .compatible = "mediatek,mt6577-i2c", .data = &mt6577_compat },
@@ -536,19 +579,31 @@ static const struct of_device_id mtk_i2c_of_match[] = {
 	{ .compatible = "mediatek,mt8186-i2c", .data = &mt8186_compat },
 	{ .compatible = "mediatek,mt8188-i2c", .data = &mt8188_compat },
 	{ .compatible = "mediatek,mt8192-i2c", .data = &mt8192_compat },
+	{ .compatible = "mediatek,mt6983-i2c", .data = &mt6983_compat },
 	{}
 };
 MODULE_DEVICE_TABLE(of, mtk_i2c_of_match);
 
+static u8 mtk_i2c_readb(struct mtk_i2c *i2c, enum I2C_REGS_OFFSET reg)
+{
+	return readb(i2c->base + i2c->ch_offset_i2c + i2c->dev_comp->regs[reg]);
+}
+
+static void mtk_i2c_writeb(struct mtk_i2c *i2c, u8 val,
+			   enum I2C_REGS_OFFSET reg)
+{
+	writeb(val, i2c->base + i2c->ch_offset_i2c + i2c->dev_comp->regs[reg]);
+}
+
 static u16 mtk_i2c_readw(struct mtk_i2c *i2c, enum I2C_REGS_OFFSET reg)
 {
-	return readw(i2c->base + i2c->dev_comp->regs[reg]);
+	return readw(i2c->base + i2c->ch_offset_i2c + i2c->dev_comp->regs[reg]);
 }
 
 static void mtk_i2c_writew(struct mtk_i2c *i2c, u16 val,
 			   enum I2C_REGS_OFFSET reg)
 {
-	writew(val, i2c->base + i2c->dev_comp->regs[reg]);
+	writew(val, i2c->base + i2c->ch_offset_i2c + i2c->dev_comp->regs[reg]);
 }
 
 static void mtk_i2c_init_hw(struct mtk_i2c *i2c)
@@ -579,6 +634,10 @@ static void mtk_i2c_init_hw(struct mtk_i2c *i2c)
 		writel(I2C_DMA_CLR_FLAG, i2c->pdmabase + OFFSET_RST);
 		mtk_i2c_writew(i2c, I2C_SOFT_RST, OFFSET_SOFTRESET);
 	}
+
+	/* Route SCP I2C multi-channel interrupts back to AP */
+	if (i2c->ch_offset_i2c == I2C_OFFSET_SCP)
+		mtk_i2c_writew(i2c, I2C_CCU_INTR_EN, OFFSET_MCU_INTR);
 
 	/* Set ioconfig */
 	if (i2c->use_push_pull)
@@ -1008,6 +1067,7 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
 	dma_addr_t rpaddr = 0;
 	dma_addr_t wpaddr = 0;
 	int ret;
+	bool isDMA;
 
 	i2c->irq_stat = 0;
 
@@ -1039,23 +1099,49 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
 	}
 
 	control_reg = mtk_i2c_readw(i2c, OFFSET_CONTROL) &
-			~(I2C_CONTROL_DIR_CHANGE | I2C_CONTROL_RS);
+			~(I2C_CONTROL_DIR_CHANGE | I2C_CONTROL_RS |
+			  I2C_CONTROL_DMA_EN | I2C_CONTROL_DMAACK_EN |
+			  I2C_CONTROL_ASYNC_MODE);
 	if ((i2c->speed_hz > I2C_MAX_FAST_MODE_PLUS_FREQ) || (left_num >= 1))
 		control_reg |= I2C_CONTROL_RS;
 
 	if (i2c->op == I2C_MASTER_WRRD)
 		control_reg |= I2C_CONTROL_DIR_CHANGE | I2C_CONTROL_RS;
 
+	/* MT6983: small transfers run in FIFO mode to avoid DMA RX zero bug */
+	if (i2c->dev_comp->fifo_size &&
+	    msgs->len <= i2c->dev_comp->fifo_size &&
+	    !(i2c->op == I2C_MASTER_WRRD &&
+	      (msgs + 1)->len > i2c->dev_comp->fifo_size)) {
+		isDMA = false;
+	} else if (i2c->ch_offset_i2c == I2C_OFFSET_SCP) {
+		dev_dbg(i2c->dev, "SCP I2C does not support DMA (len=%u)\n", msgs->len);
+		return -EPERM;
+	} else {
+		isDMA = true;
+	}
+
+	if (isDMA) {
+		control_reg |= I2C_CONTROL_DMA_EN;
+		if (i2c->dev_comp->apdma_sync)
+			control_reg |= I2C_CONTROL_DMAACK_EN |
+				       I2C_CONTROL_ASYNC_MODE;
+	}
+
 	mtk_i2c_writew(i2c, control_reg, OFFSET_CONTROL);
 
 	addr_reg = i2c_8bit_addr_from_msg(msgs);
-	mtk_i2c_writew(i2c, addr_reg, OFFSET_SLAVE_ADDR);
+	if (i2c->dev_comp->slave_addr_ver)
+		mtk_i2c_writew(i2c, addr_reg, OFFSET_SLAVE_ADDR1);
+	else
+		mtk_i2c_writew(i2c, addr_reg, OFFSET_SLAVE_ADDR);
 
 	/* Clear interrupt status */
 	mtk_i2c_writew(i2c, restart_flag | I2C_HS_NACKERR | I2C_ACKERR |
 			    I2C_ARB_LOST | I2C_TRANSAC_COMP, OFFSET_INTR_STAT);
 
-	mtk_i2c_writew(i2c, I2C_FIFO_ADDR_CLR, OFFSET_FIFO_ADDR_CLR);
+	mtk_i2c_writew(i2c, i2c->ch_offset_i2c ? I2C_FIFO_ADDR_CLR_MCH : I2C_FIFO_ADDR_CLR,
+		       OFFSET_FIFO_ADDR_CLR);
 
 	/* Enable interrupt */
 	mtk_i2c_writew(i2c, restart_flag | I2C_HS_NACKERR | I2C_ACKERR |
@@ -1084,6 +1170,7 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
 	}
 
 	/* Prepare buffer data to start transfer */
+	if (isDMA) {
 	if (i2c->op == I2C_MASTER_RD) {
 		writel(I2C_DMA_INT_FLAG_NONE, i2c->pdmabase + OFFSET_INT_FLAG);
 		writel(I2C_DMA_CON_RX | dma_sync, i2c->pdmabase + OFFSET_CON);
@@ -1184,6 +1271,13 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
 	}
 
 	writel(I2C_DMA_START_EN, i2c->pdmabase + OFFSET_EN);
+	} else if (i2c->op != I2C_MASTER_RD) {
+		u32 data_size = msgs->len;
+		u8 *ptr = msgs->buf;
+
+		while (data_size--)
+			mtk_i2c_writeb(i2c, *ptr++, OFFSET_DATA_PORT);
+	}
 
 	if (!i2c->auto_restart) {
 		start_reg = I2C_TRANSAC_START;
@@ -1191,6 +1285,19 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
 		start_reg = I2C_TRANSAC_START | I2C_RS_MUL_TRIG;
 		if (left_num >= 1)
 			start_reg |= I2C_RS_MUL_CNFG;
+	}
+	mb();
+	if (i2c->ch_offset_i2c == I2C_OFFSET_SCP && !isDMA &&
+	    i2c->op != I2C_MASTER_RD) {
+		int poll;
+		u16 fifo_len;
+
+		for (poll = 0; poll < I2C_MAX_POLLING_CNT; poll++) {
+			fifo_len = mtk_i2c_readw(i2c, OFFSET_FIFO_STAT) &
+				   I2C_FIFO_DATA_LEN_MASK;
+			if (msgs->len == fifo_len)
+				break;
+		}
 	}
 	mtk_i2c_writew(i2c, start_reg, OFFSET_START);
 
@@ -1201,7 +1308,21 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
 	mtk_i2c_writew(i2c, ~(restart_flag | I2C_HS_NACKERR | I2C_ACKERR |
 			    I2C_ARB_LOST | I2C_TRANSAC_COMP), OFFSET_INTR_MASK);
 
-	if (i2c->op == I2C_MASTER_WR) {
+	if (!isDMA) {
+		if (i2c->op == I2C_MASTER_RD) {
+			u32 data_size = msgs->len;
+			u8 *ptr = msgs->buf;
+
+			while (data_size--)
+				*ptr++ = mtk_i2c_readb(i2c, OFFSET_DATA_PORT);
+		} else if (i2c->op == I2C_MASTER_WRRD) {
+			u32 data_size = (msgs + 1)->len;
+			u8 *ptr = (msgs + 1)->buf;
+
+			while (data_size--)
+				*ptr++ = mtk_i2c_readb(i2c, OFFSET_DATA_PORT);
+		}
+	} else if (i2c->op == I2C_MASTER_WR) {
 		dma_unmap_single(i2c->dev, wpaddr,
 				 msgs->len, DMA_TO_DEVICE);
 
@@ -1373,6 +1494,9 @@ static int mtk_i2c_parse_dt(struct device_node *np, struct mtk_i2c *i2c)
 	if (i2c->clk_src_div == 0)
 		return -EINVAL;
 
+	of_property_read_u32(np, "clk_src_in_hz", &i2c->clk_src_in_hz);
+	of_property_read_u32(np, "ch_offset_i2c", &i2c->ch_offset_i2c);
+	of_property_read_u32(np, "ch_offset_dma", &i2c->ch_offset_dma);
 	i2c->have_pmic = of_property_read_bool(np, "mediatek,have-pmic");
 	i2c->use_push_pull =
 		of_property_read_bool(np, "mediatek,use-push-pull");
@@ -1380,6 +1504,61 @@ static int mtk_i2c_parse_dt(struct device_node *np, struct mtk_i2c *i2c)
 	i2c_parse_fw_timings(i2c->dev, &i2c->timing_info, true);
 
 	return 0;
+}
+
+static int mtk_i2c_finish_probe(struct mtk_i2c *i2c)
+{
+	int ret;
+
+	ret = clk_bulk_prepare_enable(I2C_MT65XX_CLK_MAX, i2c->clocks);
+	if (ret) {
+		dev_err(i2c->dev, "clock enable failed!\n");
+		return ret;
+	}
+	mtk_i2c_init_hw(i2c);
+	clk_bulk_disable(I2C_MT65XX_CLK_MAX, i2c->clocks);
+
+	ret = devm_request_irq(i2c->dev, i2c->irq, mtk_i2c_irq,
+			       IRQF_NO_SUSPEND | IRQF_TRIGGER_NONE,
+			       dev_name(i2c->dev), i2c);
+	if (ret < 0) {
+		dev_err(i2c->dev, "Request I2C IRQ %d fail\n", i2c->irq);
+		goto err_bulk_unprepare;
+	}
+
+	i2c_set_adapdata(&i2c->adap, i2c);
+	ret = i2c_add_adapter(&i2c->adap);
+	if (ret)
+		goto err_bulk_unprepare;
+
+	i2c->adap_added = true;
+	return 0;
+
+err_bulk_unprepare:
+	clk_bulk_unprepare(I2C_MT65XX_CLK_MAX, i2c->clocks);
+	return ret;
+}
+
+static void mtk_i2c_scp_init_work(struct work_struct *work)
+{
+	struct mtk_i2c *i2c = container_of(to_delayed_work(work),
+					   struct mtk_i2c, scp_init_work);
+	int ret;
+
+	if (!is_scp_ready(0)) {
+		if (i2c->scp_wait_retries++ < 100) {
+			schedule_delayed_work(&i2c->scp_init_work,
+					      msecs_to_jiffies(200));
+			return;
+		}
+		dev_err(i2c->dev, "timeout waiting for SCP ready (retries=%d)\n",
+			i2c->scp_wait_retries);
+		return;
+	}
+
+	ret = mtk_i2c_finish_probe(i2c);
+	dev_info(i2c->dev, "scp_i2c ready after SCP boot (retries=%d, ret=%d)\n",
+		 i2c->scp_wait_retries, ret);
 }
 
 static int mtk_i2c_probe(struct platform_device *pdev)
@@ -1415,12 +1594,21 @@ static int mtk_i2c_probe(struct platform_device *pdev)
 	i2c->adap.quirks = i2c->dev_comp->quirks;
 	i2c->adap.timeout = 2 * HZ;
 	i2c->adap.retries = 1;
-	i2c->adap.bus_regulator = devm_regulator_get_optional(&pdev->dev, "vbus");
-	if (IS_ERR(i2c->adap.bus_regulator)) {
-		if (PTR_ERR(i2c->adap.bus_regulator) == -ENODEV)
-			i2c->adap.bus_regulator = NULL;
-		else
-			return PTR_ERR(i2c->adap.bus_regulator);
+	/*
+	 * 仅控制器自身节点上的 vbus-supply 才是总线供电；regulator 查找会顺带遍历
+	 * 子节点（如 mt6375_tcpc 的 vbus-supply），若误取则会因等同一总线上的器件
+	 * 而导致 i2c5 无限期 deferred probe。
+	 */
+	if (of_property_present(pdev->dev.of_node, "vbus-supply")) {
+		i2c->adap.bus_regulator = devm_regulator_get_optional(&pdev->dev, "vbus");
+		if (IS_ERR(i2c->adap.bus_regulator)) {
+			if (PTR_ERR(i2c->adap.bus_regulator) == -ENODEV)
+				i2c->adap.bus_regulator = NULL;
+			else
+				return dev_err_probe(&pdev->dev,
+					PTR_ERR(i2c->adap.bus_regulator),
+					"Failed to get SCL/SDA supply\n");
+		}
 	}
 
 	ret = mtk_i2c_parse_dt(pdev->dev.of_node, i2c);
@@ -1429,6 +1617,9 @@ static int mtk_i2c_probe(struct platform_device *pdev)
 
 	if (i2c->have_pmic && !i2c->dev_comp->pmic_i2c)
 		return -EINVAL;
+
+	if (i2c->ch_offset_dma)
+		i2c->pdmabase += i2c->ch_offset_dma;
 
 	/* Fill in clk-bulk IDs */
 	for (i = 0; i < I2C_MT65XX_CLK_MAX; i++)
@@ -1469,7 +1660,10 @@ static int mtk_i2c_probe(struct platform_device *pdev)
 
 	strscpy(i2c->adap.name, I2C_DRV_NAME, sizeof(i2c->adap.name));
 
-	mtk_i2c_set_speed(i2c, clk_get_rate(i2c->clocks[speed_clk].clk));
+	if (i2c->ch_offset_i2c == I2C_OFFSET_SCP && i2c->clk_src_in_hz)
+		mtk_i2c_set_speed(i2c, i2c->clk_src_in_hz);
+	else
+		mtk_i2c_set_speed(i2c, clk_get_rate(i2c->clocks[speed_clk].clk));
 
 	if (i2c->dev_comp->max_dma_support > 32) {
 		ret = dma_set_mask(&pdev->dev,
@@ -1480,45 +1674,36 @@ static int mtk_i2c_probe(struct platform_device *pdev)
 		}
 	}
 
-	ret = clk_bulk_prepare_enable(I2C_MT65XX_CLK_MAX, i2c->clocks);
-	if (ret) {
-		dev_err(&pdev->dev, "clock enable failed!\n");
-		return ret;
-	}
-	mtk_i2c_init_hw(i2c);
-	clk_bulk_disable(I2C_MT65XX_CLK_MAX, i2c->clocks);
-
-	ret = devm_request_irq(&pdev->dev, irq, mtk_i2c_irq,
-			       IRQF_NO_SUSPEND | IRQF_TRIGGER_NONE,
-			       dev_name(&pdev->dev), i2c);
-	if (ret < 0) {
-		dev_err(&pdev->dev,
-			"Request I2C IRQ %d fail\n", irq);
-		goto err_bulk_unprepare;
-	}
-
-	i2c_set_adapdata(&i2c->adap, i2c);
-	ret = i2c_add_adapter(&i2c->adap);
-	if (ret)
-		goto err_bulk_unprepare;
-
+	i2c->irq = irq;
+	INIT_DELAYED_WORK(&i2c->scp_init_work, mtk_i2c_scp_init_work);
 	platform_set_drvdata(pdev, i2c);
 
-	return 0;
+	/* SCP 子系统 I2C 需等待 SCP 协处理器完成启动后才能安全访问寄存器 */
+	if (i2c->ch_offset_i2c == I2C_OFFSET_SCP && !is_scp_ready(0)) {
+		dev_info(&pdev->dev, "deferring scp_i2c hw init until SCP is ready\n");
+		schedule_delayed_work(&i2c->scp_init_work, msecs_to_jiffies(200));
+		return 0;
+	}
 
-err_bulk_unprepare:
-	clk_bulk_unprepare(I2C_MT65XX_CLK_MAX, i2c->clocks);
-
-	return ret;
+	return mtk_i2c_finish_probe(i2c);
 }
 
 static void mtk_i2c_remove(struct platform_device *pdev)
 {
 	struct mtk_i2c *i2c = platform_get_drvdata(pdev);
 
-	i2c_del_adapter(&i2c->adap);
+	cancel_delayed_work_sync(&i2c->scp_init_work);
+	if (i2c->adap_added) {
+		i2c_del_adapter(&i2c->adap);
+		clk_bulk_unprepare(I2C_MT65XX_CLK_MAX, i2c->clocks);
+	}
+}
 
-	clk_bulk_unprepare(I2C_MT65XX_CLK_MAX, i2c->clocks);
+static void mtk_i2c_shutdown(struct platform_device *pdev)
+{
+	struct mtk_i2c *i2c = platform_get_drvdata(pdev);
+
+	cancel_delayed_work_sync(&i2c->scp_init_work);
 }
 
 static int mtk_i2c_suspend_noirq(struct device *dev)
@@ -1559,6 +1744,7 @@ static const struct dev_pm_ops mtk_i2c_pm = {
 static struct platform_driver mtk_i2c_driver = {
 	.probe = mtk_i2c_probe,
 	.remove = mtk_i2c_remove,
+	.shutdown = mtk_i2c_shutdown,
 	.driver = {
 		.name = I2C_DRV_NAME,
 		.pm = pm_sleep_ptr(&mtk_i2c_pm),

@@ -45,6 +45,7 @@
 #include <linux/irq_work.h>
 #include <linux/ctype.h>
 #include <linux/uio.h>
+#include <linux/matisse_earlylog.h>
 #include <linux/sched/clock.h>
 #include <linux/sched/debug.h>
 #include <linux/sched/task_stack.h>
@@ -2426,6 +2427,8 @@ asmlinkage int vprintk_emit(int facility, int level,
 {
 	struct console_flush_type ft;
 	int printed_len;
+
+	matisse_earlylog_printk(fmt, args);
 
 	/* Suppress unimportant messages after panic happens */
 	if (unlikely(suppress_printk))

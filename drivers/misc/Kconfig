@@ -586,4 +586,27 @@ source "drivers/misc/keba/Kconfig"
 source "drivers/misc/amd-sbi/Kconfig"
 source "drivers/misc/rp1/Kconfig"
 source "drivers/misc/issei/Kconfig"
+source "drivers/misc/mediatek/Kconfig"
+
+config FPC1540
+	tristate "FPC1540/FPC15xx fingerprint sensor SPI driver"
+	depends on SPI
+	depends on REGULATOR
+	depends on GPIOLIB
+	help
+	  SPI driver for the Fingerprint Cards FPC1540/FPC15xx capacitive
+	  fingerprint sensor (matisse / MT6983, xaga / MT6895). Exposes
+	  /dev/fpc1540 for register access, raw SPI trustlet bridge and
+	  finger-detect IRQ notifications.
+
+	  To compile this driver as a module, choose M here: the module will be
+	  called fpc1540.
+
+config MATISSE_EARLYLOG
+	bool "Redmi K50 Pro (matisse) early log_store ring logger"
+	depends on ARM64
+	help
+	  Mirrors early printk messages into the MT6983 log_store reserved DRAM
+	  window (0x7ffbf000) so LK preserves them into expdb across resets.
+
 endmenu
